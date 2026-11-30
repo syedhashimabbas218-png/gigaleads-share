@@ -1,0 +1,23 @@
+# Run by hand (Actions → "Live AI check" → Run workflow) to check the real Deepgram key, and the
+# Claude key if present, against the app's own code. Keys come from repository secrets:
+#   Settings → Secrets and variables → Actions → DEEPGRAM_API_KEY (and optionally ANTHROPIC_API_KEY)
+# The keys never appear in the logs; the transcript of Deepgram's public sample does.
+name: Live AI check
+
+on:
+  workflow_dispatch:
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Live transcription and summary checks
+        env:
+          DEEPGRAM_API_KEY: ${{ secrets.DEEPGRAM_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: cargo test -p reel-core --test live_ai -- --ignored --nocapture --test-threads=1

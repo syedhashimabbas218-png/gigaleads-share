@@ -1,0 +1,19 @@
+# Cloudflare Tunnel: the team app and public share pages reach the VPS without opening ports.
+#   cloudflared tunnel create reel
+#   cloudflared tunnel route dns reel loom.example.com
+#   cloudflared tunnel route dns reel watch.example.com
+#   sudo cp deploy/cloudflared.yml /etc/cloudflared/config.yml && sudo cloudflared service install
+#
+# Then in Zero Trust → Access → Applications, add a self-hosted app for loom.example.com
+# with Google Workspace as the login method and a policy like "Emails ending in @example.com".
+# Do NOT put watch.example.com behind Access; it's the public share host.
+
+tunnel: reel
+credentials-file: /etc/cloudflared/reel.json
+
+ingress:
+  - hostname: loom.example.com
+    service: http://127.0.0.1:3000
+  - hostname: watch.example.com
+    service: http://127.0.0.1:3000
+  - service: http_status:404

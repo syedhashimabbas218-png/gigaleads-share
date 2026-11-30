@@ -1,0 +1,9 @@
+[Unit]
+Description=Back up Gigaleads Share to Google Drive
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=reel
+EnvironmentFile=/etc/reel/reel.env
+ExecStart=/opt/reel/backup.sh

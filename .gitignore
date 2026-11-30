@@ -1,0 +1,6 @@
+/target
+/data
+/dist
+.env
+e2e-screenshots/
+node_modules/

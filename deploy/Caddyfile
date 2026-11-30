@@ -1,0 +1,15 @@
+# Caddy serves ONLY the media host, directly from the VPS (not through Cloudflare's proxy:
+# Cloudflare's terms don't allow streaming video through its free CDN).
+# Caddy gets and renews the HTTPS certificate automatically. Open ports 80 and 443 in the
+# firewall; nothing else needs to be public.
+#
+# DNS: media.example.com  A  <VPS IP>   (in Cloudflare DNS: "DNS only", grey cloud)
+
+media.example.com {
+	reverse_proxy 127.0.0.1:3000 {
+		flush_interval -1
+	}
+	log {
+		output file /var/log/caddy/media.log
+	}
+}

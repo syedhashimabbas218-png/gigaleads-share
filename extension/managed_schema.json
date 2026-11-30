@@ -1,0 +1,10 @@
+{
+  "type": "object",
+  "properties": {
+    "appUrl": {
+      "title": "Gigaleads Share app URL",
+      "description": "Your team's Gigaleads Share address, e.g. https://loom.example.com. Set this in the Google Admin console so nobody has to configure the extension.",
+      "type": "string"
+    }
+  }
+}

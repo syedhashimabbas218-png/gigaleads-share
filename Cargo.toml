@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/app", "crates/frontend", "crates/server"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+reel-core = { path = "crates/core" }
+reel-app = { path = "crates/app", default-features = false }
+
+leptos = "0.8.23"
+leptos_meta = "0.8"
+leptos_router = "0.8"
+leptos_axum = "0.8.10"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = "0.3"
+console_error_panic_hook = "0.1"
+
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["fs", "trace"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rand = "0.9"
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+jsonwebtoken = "9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots"] }
+dotenvy = "0.15"
+http = "1"
+
+[[workspace.metadata.leptos]]
+name = "reel"
+bin-package = "reel-server"
+lib-package = "reel-frontend"
+output-name = "reel"
+site-root = "target/site"
+site-pkg-dir = "pkg"
+style-file = "style/main.css"
+assets-dir = "public"
+site-addr = "127.0.0.1:3000"
+reload-port = 3001
+browserquery = "defaults"
+lib-profile-release = "wasm-release"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
