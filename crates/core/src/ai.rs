@@ -146,7 +146,7 @@ pub fn merge_segments(chunks: &[(usize, WhisperResult)]) -> (Vec<Segment>, Optio
         }
     }
     out.sort_by_key(|s| s.start_ms);
-    (out, language)
+    (join_fragments(out), language)
 }
 
 fn vtt_time(ms: i64) -> String {
@@ -174,6 +174,33 @@ pub fn transcript_for_prompt(segments: &[Segment]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Longest transcript line built by joining fragments (also one caption cue).
+pub const MAX_LINE_CHARS: usize = 125;
+/// Pieces further apart than this stay separate lines.
+const MAX_JOIN_GAP_MS: i64 = 1500;
+
+/// Speech recognizers split at short pauses, which gives fragments like "the first, spacewalk,"
+/// or "And,". Join each piece onto the previous line while that line hasn't finished a sentence,
+/// the pause between them is short and the result stays under MAX_LINE_CHARS.
+pub fn join_fragments(segments: Vec<Segment>) -> Vec<Segment> {
+    let mut out: Vec<Segment> = Vec::with_capacity(segments.len());
+    for s in segments {
+        if let Some(last) = out.last_mut() {
+            let ends_sentence = last.text.trim_end().trim_end_matches(['"', '\'', '”', '’', ')']).ends_with(['.', '!', '?', '…']);
+            let gap = s.start_ms - last.end_ms.max(last.start_ms);
+            let fits = last.text.chars().count() + 1 + s.text.chars().count() <= MAX_LINE_CHARS;
+            if !ends_sentence && gap <= MAX_JOIN_GAP_MS && fits {
+                last.text.push(' ');
+                last.text.push_str(&s.text);
+                last.end_ms = last.end_ms.max(s.end_ms);
+                continue;
+            }
+        }
+        out.push(s);
+    }
+    out
 }
 
 // ---------------------------------------------------------------- Deepgram
@@ -257,7 +284,7 @@ pub fn parse_deepgram(v: &Value) -> (Vec<Segment>, Option<String>) {
         }
     }
     out.sort_by_key(|s| s.start_ms);
-    (out, language)
+    (join_fragments(out), language)
 }
 
 // ---------------------------------------------------------------- Claude
@@ -614,6 +641,34 @@ mod tests {
         let plain = json!({ "metadata": { "duration": 3.0 }, "results": { "channels": [{ "alternatives": [{ "transcript": "Just text" }] }] } });
         assert_eq!(parse_deepgram(&plain).0, vec![Segment { start_ms: 0, end_ms: 3000, text: "Just text".into() }]);
         assert!(parse_deepgram(&json!({})).0.is_empty());
+    }
+
+    #[test]
+    fn joins_fragments_into_lines() {
+        // Utterances Deepgram returned for its spacewalk sample (live check, Nov 2026).
+        let seg = |s: f64, e: f64, t: &str| Segment { start_ms: (s * 1000.0) as i64, end_ms: (e * 1000.0) as i64, text: t.into() };
+        let lines = join_fragments(vec![
+            seg(0.0, 3.92, "Yeah. As as much as, it's worth celebrating,"),
+            seg(4.4, 6.24, "the first, spacewalk,"),
+            seg(6.4, 8.3, "with an all female team,"),
+            seg(8.5, 12.5, "I think many of us are looking forward to it just being normal."),
+            seg(12.9, 13.3, "And,"),
+            seg(13.9, 21.9, "I think if it signifies anything, it is, to honor the the women who came before us, who, were skilled and qualified,"),
+            seg(22.3, 25.9, "and didn't get the same opportunities that we have today."),
+        ]);
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, vec![
+            "Yeah. As as much as, it's worth celebrating, the first, spacewalk, with an all female team,",
+            "I think many of us are looking forward to it just being normal.",
+            "And, I think if it signifies anything, it is, to honor the the women who came before us, who, were skilled and qualified,",
+            "and didn't get the same opportunities that we have today.",
+        ]);
+        assert_eq!((lines[0].start_ms, lines[0].end_ms), (0, 8300), "a joined line spans its pieces");
+        assert!(lines.iter().all(|l| l.text.chars().count() <= MAX_LINE_CHARS));
+
+        // A long pause keeps pieces apart even mid-sentence.
+        let apart = join_fragments(vec![seg(0.0, 1.0, "So,"), seg(5.0, 6.0, "next topic.")]);
+        assert_eq!(apart.len(), 2);
     }
 
     #[test]
