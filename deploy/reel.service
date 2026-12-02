@@ -7,7 +7,9 @@ Wants=network-online.target
 Type=simple
 User=reel
 Group=reel
+# reel.env is written by the Deploy workflow. local.env (optional) is yours and wins.
 EnvironmentFile=/etc/reel/reel.env
+EnvironmentFile=-/etc/reel/local.env
 WorkingDirectory=/opt/reel
 ExecStart=/opt/reel/reel-server
 Restart=always

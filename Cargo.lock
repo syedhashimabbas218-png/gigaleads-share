@@ -2230,10 +2230,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "dotenvy",
  "http",
  "leptos",
  "leptos_axum",
+ "rand 0.9.5",
  "reel-app",
  "reel-core",
  "serde",

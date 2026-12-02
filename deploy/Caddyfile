@@ -1,15 +1,19 @@
-# Caddy serves ONLY the media host, directly from the VPS (not through Cloudflare's proxy:
-# Cloudflare's terms don't allow streaming video through its free CDN).
-# Caddy gets and renews the HTTPS certificate automatically. Open ports 80 and 443 in the
-# firewall; nothing else needs to be public.
+# Caddy in front of Gigaleads Share. install.sh fills in {{DOMAIN}} and copies this to
+# /etc/caddy/Caddyfile. Caddy gets and renews the HTTPS certificate on its own, as soon as the
+# domain's DNS A record points at this server and ports 80 and 443 are open.
 #
-# DNS: media.example.com  A  <VPS IP>   (in Cloudflare DNS: "DNS only", grey cloud)
+# Everything goes to the one app, which decides what each path may reach:
+#   /s/...  public share pages     /m/...  video files (signed, expiring links)
+#   /auth/  Google sign-in         everything else: the team app (signed-in only)
 
-media.example.com {
-	reverse_proxy 127.0.0.1:3000 {
-		flush_interval -1
+{{DOMAIN}} {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
 	}
-	log {
-		output file /var/log/caddy/media.log
+	reverse_proxy 127.0.0.1:3000 {
+		# Stream video and uploads straight through, without buffering.
+		flush_interval -1
 	}
 }

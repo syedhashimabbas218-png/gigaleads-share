@@ -278,7 +278,7 @@ fn VideoView(d: VideoDetail) -> impl IntoView {
                         </button>
                         <Menu open=menu_open>
                             {move || download_url.get_value().map(|u| view! {
-                                <a class="menu-item" href=u download="">
+                                <a class="menu-item" href=u download="" rel="external">
                                     <Icon name="download" size=16/>
                                     "Download video"
                                 </a>
@@ -340,7 +340,7 @@ fn VideoView(d: VideoDetail) -> impl IntoView {
                                     <div><dt>"File size"</dt><dd>{format::size(d.size_bytes)}</dd></div>
                                 </dl>
                                 {d.download_url.clone().map(|u| view! {
-                                    <a class="btn block" href=u download="">
+                                    <a class="btn block" href=u download="" rel="external">
                                         <Icon name="download" size=16/>
                                         "Download video"
                                     </a>

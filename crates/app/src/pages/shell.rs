@@ -46,6 +46,9 @@ pub fn AppShell(children: Children) -> impl IntoView {
                                         <div class="me-name">{m.name}</div>
                                         <div class="me-email">{m.email}</div>
                                     </div>
+                                    <a class="icon-btn sm signout" href="/auth/logout" rel="external" title="Sign out" aria-label="Sign out">
+                                        <Icon name="logout" size=16/>
+                                    </a>
                                 </div>
                             })
                         })}

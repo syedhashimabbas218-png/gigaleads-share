@@ -1,9 +1,12 @@
 [Unit]
 Description=Back up Gigaleads Share to Google Drive
 After=network-online.target
+# Skipped (not failed) until backups are set up: see the comments in /opt/reel/backup.sh.
+ConditionPathExists=/etc/reel/restic.pass
 
 [Service]
 Type=oneshot
 User=reel
 EnvironmentFile=/etc/reel/reel.env
+EnvironmentFile=-/etc/reel/local.env
 ExecStart=/opt/reel/backup.sh

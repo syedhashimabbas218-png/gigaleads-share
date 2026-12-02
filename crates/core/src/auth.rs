@@ -51,6 +51,8 @@ pub struct Authenticator {
 enum Mode {
     Dev(String),
     Access(AccessVerifier),
+    /// Identity comes from a session cookie (see `google` and `sessions`), not from `identify`.
+    Google,
 }
 
 impl Authenticator {
@@ -60,6 +62,7 @@ impl Authenticator {
             AuthMode::CloudflareAccess { team_domain, audience } => {
                 Mode::Access(AccessVerifier::new(team_domain.clone(), audience.clone()))
             }
+            AuthMode::Google(_) => Mode::Google,
         };
         Ok(Self { mode, allowed_domains: config.allowed_email_domains.clone() })
     }
@@ -68,11 +71,22 @@ impl Authenticator {
         matches!(self.mode, Mode::Dev(_))
     }
 
+    pub fn is_google(&self) -> bool {
+        matches!(self.mode, Mode::Google)
+    }
+
+    /// Is this email's domain allowed? (Empty list = any.)
+    pub fn domain_allowed(&self, email: &str) -> bool {
+        let domain = email.rsplit('@').next().unwrap_or_default().to_lowercase();
+        self.allowed_domains.is_empty() || self.allowed_domains.contains(&domain)
+    }
+
     /// `access_jwt` is the value of the `Cf-Access-Jwt-Assertion` header, if any.
     pub async fn identify(&self, access_jwt: Option<&str>) -> Result<Identity, AuthError> {
         let identity = match &self.mode {
             Mode::Dev(email) => Identity { email: email.clone() },
             Mode::Access(v) => v.verify(access_jwt.ok_or(AuthError::Missing)?).await?,
+            Mode::Google => return Err(AuthError::Missing),
         };
         self.check_domain(identity)
     }

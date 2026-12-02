@@ -5,7 +5,8 @@ Recording, upload and login all happen in the web app, so there's one recorder t
 
 ## Try it locally
 1. `chrome://extensions` → enable Developer mode → **Load unpacked** → pick this folder.
-2. Open the extension's Options and set the address (e.g. `http://app.localhost:3000` in dev).
+2. It opens https://share.gigaleads.nl by default. For local development, set the address in the
+   extension's Options (e.g. `http://app.localhost:3000`).
 
 ## Roll out to the team (Google Workspace)
 1. Zip this folder and upload it in the Chrome Web Store developer dashboard.
@@ -15,6 +16,6 @@ Recording, upload and login all happen in the web app, so there's one recorder t
    by ID → **Force install**.
 3. In the same place, under the extension's **Policy for extensions**, paste:
    ```json
-   { "appUrl": { "Value": "https://loom.example.com" } }
+   { "appUrl": { "Value": "https://share.gigaleads.nl" } }
    ```
    Everyone gets the extension pre-configured, with nothing to set up.

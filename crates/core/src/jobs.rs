@@ -565,6 +565,9 @@ async fn housekeeping(ctx: Ctx) {
             Ok(()) => tracing::info!("database snapshot written to {}", dest.display()),
             Err(e) => tracing::error!("database snapshot failed: {e:#}"),
         }
+        if let Err(e) = crate::sessions::purge_expired(&ctx.db).await {
+            tracing::error!("session cleanup failed: {e:#}");
+        }
         if let Err(e) = purge_abandoned(&ctx).await {
             tracing::error!("cleanup of abandoned recordings failed: {e:#}");
         }

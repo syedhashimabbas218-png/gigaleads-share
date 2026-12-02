@@ -1,17 +1,18 @@
-//! Routes each request by hostname, and enforces what each host may serve:
+//! Decides what each request may reach, and who is making it.
 //!
-//! | Host    | Serves                                       | Login                 |
-//! |---------|----------------------------------------------|-----------------------|
-//! | app.    | everything except /m/ and /s/                | required (Access JWT) |
-//! | watch.  | /s/*, /api/public/*, /pkg/*, /assets/*       | none                  |
-//! | media.  | /m/* (signed, expiring URLs)                 | signature             |
+//! | Part   | Paths                                          | Access                        |
+//! |--------|------------------------------------------------|-------------------------------|
+//! | app    | everything else (library, recorder, API)       | signed-in team member         |
+//! | watch  | /s/*, /api/public/*, /pkg/*, /assets/*         | anyone (public share pages)   |
+//! | media  | /m/* (video files)                             | signed, expiring URL          |
 //!
-//! Even if Cloudflare were misconfigured, the watch and media hosts can't reach the library,
-//! and the app host can't be used without a valid login token.
+//! With one hostname (production: share.gigaleads.nl) the part is chosen by path. With three
+//! hostnames (local dev: app./watch./media.localhost) it's chosen by host, and each host serves
+//! only its own part.
 
 use axum::{
     extract::{Request, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderValue, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
     Json,
@@ -26,8 +27,20 @@ pub enum Site {
     Media,
 }
 
-pub fn classify(config: &Config, host: &str) -> Option<Site> {
+pub fn classify(config: &Config, host: &str, path: &str) -> Option<Site> {
     let host = host.to_lowercase();
+    if config.single_host() {
+        if host != Config::host_of(&config.app_origin) {
+            return None;
+        }
+        return Some(if path.starts_with("/m/") {
+            Site::Media
+        } else if watch_allows(path) {
+            Site::Watch
+        } else {
+            Site::App
+        });
+    }
     if host == Config::host_of(&config.app_origin) {
         Some(Site::App)
     } else if host == Config::host_of(&config.watch_origin) {
@@ -68,7 +81,7 @@ pub async fn guard(State(state): State<AppState>, mut req: Request, next: Next) 
         return next.run(req).await;
     }
 
-    let Some(site) = classify(config, &host) else {
+    let Some(site) = classify(config, &host, &path) else {
         // Dev convenience: http://localhost:3000/... -> the app host.
         let bare = host.split(':').next().unwrap_or_default();
         if state.ctx.auth.is_dev() && (bare == "localhost" || bare == "127.0.0.1") {
@@ -91,20 +104,45 @@ pub async fn guard(State(state): State<AppState>, mut req: Request, next: Next) 
         return not_found();
     }
 
-    if site == Site::App && !is_static(&path) {
-        let token = req.headers().get(ACCESS_JWT_HEADER).and_then(|v| v.to_str().ok());
-        let identity = match state.ctx.auth.identify(token).await {
-            Ok(i) => i,
-            Err(e) => {
-                tracing::warn!(%path, "rejected request: {e}");
-                return unauthorized(&path, &e.to_string());
+    if site == Site::App && !is_static(&path) && !path.starts_with("/auth/") {
+        // Changes (POST/PUT/DELETE) must come from our own pages: blocks cross-site requests that
+        // would ride on the session cookie.
+        if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+            if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|o| o.to_str().ok()) {
+                if origin != config.app_origin {
+                    tracing::warn!(%path, %origin, "blocked cross-site request");
+                    return (StatusCode::FORBIDDEN, "Cross-site request blocked").into_response();
+                }
             }
-        };
-        let user = match models::upsert_user(&state.ctx.db, &identity.email, None).await {
-            Ok(u) => u,
-            Err(e) => {
-                tracing::error!("user lookup failed: {e}");
-                return (StatusCode::INTERNAL_SERVER_ERROR, "database error").into_response();
+        }
+        let user = if state.ctx.auth.is_google() {
+            let token = cookie(&req, reel_core::sessions::COOKIE);
+            match token {
+                Some(t) => match reel_core::sessions::user_for(&state.ctx.db, &t).await {
+                    Ok(Some(u)) => u,
+                    Ok(None) => return login_required(&req),
+                    Err(e) => {
+                        tracing::error!("session lookup failed: {e}");
+                        return (StatusCode::INTERNAL_SERVER_ERROR, "database error").into_response();
+                    }
+                },
+                None => return login_required(&req),
+            }
+        } else {
+            let token = req.headers().get(ACCESS_JWT_HEADER).and_then(|v| v.to_str().ok());
+            let identity = match state.ctx.auth.identify(token).await {
+                Ok(i) => i,
+                Err(e) => {
+                    tracing::warn!(%path, "rejected request: {e}");
+                    return unauthorized(&path, &e.to_string());
+                }
+            };
+            match models::upsert_user(&state.ctx.db, &identity.email, None).await {
+                Ok(u) => u,
+                Err(e) => {
+                    tracing::error!("user lookup failed: {e}");
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "database error").into_response();
+                }
             }
         };
         req.extensions_mut().insert(CurrentUser { id: user.id, email: user.email, name: user.name });
@@ -124,6 +162,28 @@ pub async fn guard(State(state): State<AppState>, mut req: Request, next: Next) 
     res
 }
 
+/// Reads one cookie from the request.
+pub fn cookie(req: &Request, name: &str) -> Option<String> {
+    req.headers()
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v.to_string())
+}
+
+/// Not signed in: pages go to the login screen (and come back afterwards); API calls get 401.
+fn login_required(req: &Request) -> Response {
+    let path = req.uri().path();
+    if path.starts_with("/api/") {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "not signed in" }))).into_response();
+    }
+    let next = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    Redirect::to(&format!("/auth/login?next={}", crate::auth::encode_component(next))).into_response()
+}
+
 fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "Not found").into_response()
 }
@@ -139,6 +199,36 @@ fn unauthorized(path: &str, reason: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn config(app: &str, watch: &str, media: &str) -> Config {
+        std::env::set_var("AUTH_MODE", "dev");
+        let mut c = Config::from_env().unwrap();
+        c.app_origin = app.into();
+        c.watch_origin = watch.into();
+        c.media_origin = media.into();
+        c
+    }
+
+    #[test]
+    fn single_host_routes_by_path() {
+        let c = config("https://share.gigaleads.nl", "https://share.gigaleads.nl", "https://share.gigaleads.nl");
+        assert!(c.single_host());
+        let h = "share.gigaleads.nl";
+        assert_eq!(classify(&c, h, "/"), Some(Site::App));
+        assert_eq!(classify(&c, h, "/v/abc"), Some(Site::App));
+        assert_eq!(classify(&c, h, "/api/app/list_videos"), Some(Site::App));
+        assert_eq!(classify(&c, h, "/auth/login"), Some(Site::App));
+        assert_eq!(classify(&c, h, "/s/token"), Some(Site::Watch));
+        assert_eq!(classify(&c, h, "/api/public/public_video"), Some(Site::Watch));
+        assert_eq!(classify(&c, h, "/pkg/reel.wasm"), Some(Site::Watch));
+        assert_eq!(classify(&c, h, "/m/abc/video.mp4"), Some(Site::Media));
+        assert_eq!(classify(&c, "evil.example", "/"), None);
+
+        let multi = config("http://app.localhost:3000", "http://watch.localhost:3000", "http://media.localhost:3000");
+        assert!(!multi.single_host());
+        assert_eq!(classify(&multi, "watch.localhost:3000", "/"), Some(Site::Watch));
+        assert_eq!(classify(&multi, "app.localhost:3000", "/s/x"), Some(Site::App));
+    }
 
     #[test]
     fn path_rules() {

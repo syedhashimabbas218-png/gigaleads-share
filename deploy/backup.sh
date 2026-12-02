@@ -3,11 +3,13 @@
 # Runs every few hours via reel-backup.timer. Contabo's auto-backups are the first line of
 # defence; this is the off-site copy.
 #
-# One-time setup (as the reel user):
-#   rclone config            # remote "gdrive", type drive, scope "drive", a service account
-#                            # added as Content manager on the Shared Drive, team_drive=<id>
-#   export RESTIC_REPOSITORY=rclone:gdrive:reel-backups RESTIC_PASSWORD_FILE=/etc/reel/restic.pass
-#   restic init
+# One-time setup on the VPS, as root. Until /etc/reel/restic.pass exists the timer skips quietly.
+#   sudo -u reel rclone config   # remote "gdrive", type drive, scope "drive", a service account
+#                                # added as Content manager on the Shared Drive, team_drive=<id>
+#   openssl rand -base64 32 > /etc/reel/restic.pass   # keep a copy in your password manager!
+#   chown reel:reel /etc/reel/restic.pass && chmod 400 /etc/reel/restic.pass
+#   sudo -u reel RESTIC_REPOSITORY=rclone:gdrive:reel-backups RESTIC_PASSWORD_FILE=/etc/reel/restic.pass restic init
+#   systemctl start reel-backup   # first backup now; then every 4 hours
 set -euo pipefail
 
 : "${DATA_DIR:=/srv/reel/data}"

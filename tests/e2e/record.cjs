@@ -6,6 +6,7 @@
 // Needs Playwright with Chromium (`npm i -g playwright && npx playwright install chromium`).
 const { chromium } = require('playwright');
 const path = require('path');
+const http = require('http');
 const fs = require('fs');
 
 const APP = process.env.APP_ORIGIN || 'http://app.localhost:3000';
@@ -13,6 +14,19 @@ const SHOTS = process.env.SHOTS_DIR || path.join(process.cwd(), 'e2e-screenshots
 fs.mkdirSync(SHOTS, { recursive: true });
 
 const results = [];
+// A raw POST straight to the local server (Node can't resolve *.localhost names); returns the status.
+function rawPost(url, headers = {}) {
+  const u = new URL(url);
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: '127.0.0.1', port: u.port || 80, path: u.pathname + u.search, method: 'POST',
+        headers: { Host: u.host, 'content-type': 'application/x-www-form-urlencoded', ...headers } },
+      (res) => { res.resume(); resolve(res.statusCode); });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 function check(name, ok, detail = '') {
   results.push({ name, ok, detail });
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ' — ' + detail : ''}`);
@@ -58,10 +72,39 @@ async function videoInfo(page) {
   await ctx.grantPermissions(['camera', 'microphone', 'clipboard-read', 'clipboard-write'], { origin: APP });
   const errors = [];
 
-  // ---------- 1. Record through the UI ----------
+  // ---------- 0. Sign in (Google mode) ----------
   const page = await ctx.newPage();
   watchErrors(page, errors);
-  await page.goto(`${APP}/record`);
+  if (process.env.LOGIN === 'google') {
+    const MOCK = 'http://127.0.0.1:4010';
+    const nextUser = (u) => fetch(`${MOCK}/__google/next`, { method: 'POST', body: JSON.stringify(u) });
+    const api401 = await rawPost(`${APP}/api/app/list_videos`);
+    check('API refuses requests without a session', api401 === 401, `status ${api401}`);
+
+    await page.goto(`${APP}/record`);
+    await page.waitForURL(/\/auth\/login\?next=%2Frecord/);
+    check('signed-out visitors land on the login page', true, page.url());
+    await page.screenshot({ path: path.join(SHOTS, '00-login.png') });
+
+    await nextUser({ email: 'someone@gmail.test', name: 'Someone' }); // personal account: no hd claim
+    await page.getByRole('link', { name: 'Continue with Google' }).click();
+    const refused = await page.locator('.login-error').innerText({ timeout: 10000 });
+    check('accounts outside the company are refused', /can't use Gigaleads Share/.test(refused), refused);
+
+    await nextUser({ email: 'alex.morgan@gigaleads.test', hd: 'gigaleads.test', name: 'Alex Morgan' });
+    await page.getByRole('link', { name: 'Continue with Google' }).click();
+    await page.waitForURL(`${APP}/record`);
+    check('company account signs in and returns to the page it wanted', true);
+    const cookieHeader = (await ctx.cookies(APP)).map((c) => `${c.name}=${c.value}`).join('; ');
+    check('session cookie is HttpOnly', (await ctx.cookies(APP)).some((c) => c.name === 'gls_session' && c.httpOnly));
+    const csrf = await rawPost(`${APP}/api/app/list_videos`, { Origin: 'https://evil.example', Cookie: cookieHeader });
+    const same = await rawPost(`${APP}/api/app/list_videos`, { Origin: APP, Cookie: cookieHeader });
+    check('cross-site writes are blocked even when signed in', csrf === 403 && same === 200, `evil ${csrf}, own ${same}`);
+  } else {
+    await page.goto(`${APP}/record`);
+  }
+
+  // ---------- 1. Record through the UI ----------
   await ready(page);
   await page.screenshot({ path: path.join(SHOTS, '01-record-setup.png') });
 
@@ -237,7 +280,8 @@ async function videoInfo(page) {
   check('guest can comment on the public link', /guest/.test(await guestComment.innerText()) && (await pub.locator('.comment').count()) === 2);
   await pub.screenshot({ path: path.join(SHOTS, '07b-public-comments.png') });
   const leak = await pub.goto(publicUrl.replace(/\/s\/.*/, '/'));
-  check('public host does not expose the library', leak.status() === 404, `status ${leak.status()}`);
+  const leakBlocked = leak.status() === 404 || /\/auth\/login/.test(pub.url());
+  check('outsiders cannot reach the library', leakBlocked, `status ${leak.status()} at ${pub.url()}`);
   await pub.goto(publicUrl);
   await pub.waitForTimeout(500);
   await pub.screenshot({ path: path.join(SHOTS, '07-public-page.png') });
@@ -290,6 +334,14 @@ async function videoInfo(page) {
   await again.goto(recoveredUrl);
   const recInfo = await videoInfo(again);
   check('recovered video plays', recInfo.duration > 2, JSON.stringify(recInfo));
+
+  if (process.env.LOGIN === 'google') {
+    await again.goto(`${APP}/`);
+    await again.getByRole('link', { name: 'Sign out' }).click();
+    await again.waitForURL(/\/auth\/login/);
+    await again.goto(`${APP}/`);
+    check('sign out ends the session', /\/auth\/login/.test(again.url()), again.url());
+  }
 
   check('no console or hydration errors', errors.length === 0, errors.slice(0, 5).join('\n'));
   await browser.close();

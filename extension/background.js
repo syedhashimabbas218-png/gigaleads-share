@@ -1,7 +1,7 @@
 // Gigaleads Share launcher. The recorder itself is the web app's /record page, opened in a small
 // window, so the extension and web app share one recorder and one login.
 
-const DEFAULT_APP_URL = ""; // optional: bake in your URL at build time
+const DEFAULT_APP_URL = "https://share.gigaleads.nl"; // overridden by Options or the Admin console policy
 
 async function appUrl() {
   // 1. Set by your Google Workspace admin (policy), 2. set by the user in Options.

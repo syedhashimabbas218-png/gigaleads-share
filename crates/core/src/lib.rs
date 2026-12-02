@@ -5,9 +5,11 @@ pub mod ai;
 pub mod auth;
 pub mod config;
 pub mod db;
+pub mod google;
 pub mod ids;
 pub mod jobs;
 pub mod models;
+pub mod sessions;
 pub mod signing;
 pub mod storage;
 
@@ -27,6 +29,8 @@ pub struct Ctx {
     pub storage: Storage,
     pub signer: Arc<Signer>,
     pub auth: Arc<Authenticator>,
+    /// Set when AUTH_MODE=google.
+    pub google: Option<Arc<google::GoogleAuth>>,
     pub jobs: JobQueue,
 }
 
@@ -37,7 +41,14 @@ impl Ctx {
         let db = db::connect(&config.data_dir.join("reel.sqlite")).await?;
         let signer = Signer::load_or_create(config.media_signing_key.as_deref(), &storage.secrets_dir()).await?;
         let auth = Authenticator::from_config(&config)?;
+        let google = match &config.auth_mode {
+            config::AuthMode::Google(g) => {
+                Some(Arc::new(google::GoogleAuth::new(g.clone(), &config.app_origin, config.allowed_email_domains.clone())))
+            }
+            _ => None,
+        };
         Ok(Self {
+            google,
             config: Arc::new(config),
             db,
             storage,

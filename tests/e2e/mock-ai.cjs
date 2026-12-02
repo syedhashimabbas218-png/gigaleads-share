@@ -7,9 +7,24 @@
 //   CF_ACCOUNT_ID=test-account CF_API_TOKEN=test-cf-token WORKERS_AI_BASE_URL=http://127.0.0.1:4010/client/v4
 //   ANTHROPIC_API_KEY=test-anthropic-key ANTHROPIC_BASE_URL=http://127.0.0.1:4010
 const http = require('http');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+
+// ---- Mock Google sign-in (OpenID Connect). Signs ID tokens with a throwaway test key.
+const GOOGLE_KEY = fs.readFileSync(path.join(__dirname, '../../crates/core/testdata/access-test-key.pem'), 'utf8');
+const GOOGLE_JWK = { ...crypto.createPublicKey(GOOGLE_KEY).export({ format: 'jwk' }), kid: 'mock-g1', alg: 'RS256', use: 'sig' };
+const GOOGLE_ISS = 'https://accounts.mock-google.test';
+const googleCodes = new Map();
+let nextGoogleUser = { email: 'alex.morgan@gigaleads.test', hd: 'gigaleads.test', name: 'Alex Morgan' };
+const b64url = (b) => Buffer.from(b).toString('base64url');
+function signJwt(payload) {
+  const data = `${b64url(JSON.stringify({ alg: 'RS256', kid: 'mock-g1', typ: 'JWT' }))}.${b64url(JSON.stringify(payload))}`;
+  return `${data}.${b64url(crypto.sign('RSA-SHA256', Buffer.from(data), GOOGLE_KEY))}`;
+}
 
 const PORT = Number(process.env.MOCK_AI_PORT || 4010);
-const log = { whisper: [], deepgram: [], messages: [], rejected: [] };
+const log = { whisper: [], deepgram: [], messages: [], google: [], rejected: [] };
 
 const SEGMENTS = [
   { start: 0.0, end: 2.4, text: ' Hi team, quick update on the checkout fix.' },
@@ -51,6 +66,45 @@ const server = http.createServer((req, res) => {
   req.on('end', () => {
     const raw = Buffer.concat(chunks);
     const body = raw.toString('utf8');
+
+    // ---- Google: authorize (redirects straight back), token exchange, signing keys
+    if (req.method === 'GET' && req.url.startsWith('/o/oauth2/v2/auth')) {
+      const q = new URL(req.url, 'http://x').searchParams;
+      if (q.get('client_id') !== 'test-client-id') return reject(res, `google client_id ${q.get('client_id')}`);
+      if (q.get('response_type') !== 'code') return reject(res, 'google response_type must be code');
+      if (!/openid/.test(q.get('scope') || '') || !/email/.test(q.get('scope') || '')) return reject(res, 'google scope needs openid email');
+      if (!q.get('state') || !q.get('nonce') || !q.get('redirect_uri')) return reject(res, 'google state/nonce/redirect_uri missing');
+      const code = crypto.randomBytes(12).toString('hex');
+      googleCodes.set(code, { nonce: q.get('nonce'), redirect_uri: q.get('redirect_uri'), user: nextGoogleUser });
+      log.google.push({ step: 'authorize', hd: q.get('hd') });
+      res.writeHead(302, { location: `${q.get('redirect_uri')}?code=${code}&state=${encodeURIComponent(q.get('state'))}` });
+      return res.end();
+    }
+    if (req.method === 'POST' && req.url === '/token') {
+      const f = new URLSearchParams(body);
+      const entry = googleCodes.get(f.get('code'));
+      if (f.get('grant_type') !== 'authorization_code') return reject(res, 'google grant_type');
+      if (f.get('client_id') !== 'test-client-id' || f.get('client_secret') !== 'test-client-secret') return reject(res, 'google client credentials');
+      if (!entry) return reject(res, 'google code unknown or reused');
+      if (f.get('redirect_uri') !== entry.redirect_uri) return reject(res, 'google redirect_uri mismatch');
+      googleCodes.delete(f.get('code'));
+      const now = Math.floor(Date.now() / 1000);
+      const u = entry.user;
+      const claims = { iss: GOOGLE_ISS, aud: 'test-client-id', sub: u.email, email: u.email, email_verified: true, name: u.name, nonce: entry.nonce, iat: now, exp: now + 3600 };
+      if (u.hd) claims.hd = u.hd;
+      log.google.push({ step: 'token', email: u.email });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ access_token: 'mock', expires_in: 3600, token_type: 'Bearer', id_token: signJwt(claims) }));
+    }
+    if (req.method === 'GET' && req.url === '/oauth2/v3/certs') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ keys: [GOOGLE_JWK] }));
+    }
+    if (req.method === 'POST' && req.url === '/__google/next') {
+      nextGoogleUser = JSON.parse(body);
+      res.writeHead(204);
+      return res.end();
+    }
 
     // ---- Deepgram: POST /v1/listen?model=nova-3&... with the raw audio as the body
     if (req.method === 'POST' && req.url.startsWith('/v1/listen')) {

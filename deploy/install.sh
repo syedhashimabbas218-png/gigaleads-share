@@ -1,14 +1,101 @@
 #!/usr/bin/env bash
-# First-time setup on a fresh Ubuntu/Debian VPS. Run as root from the unpacked dist/ folder
-# together with the files in deploy/.
+# Installs or updates Gigaleads Share on an Ubuntu 24.04 VPS. Safe to run again and again: the
+# Deploy workflow runs it on every deploy.
+#
+#   sudo REEL_DOMAIN=share.gigaleads.nl ./install.sh      (from the unpacked dist/ folder)
+#
+# What it does: installs FFmpeg, Caddy (HTTPS), restic + rclone (backups) and a firewall that
+# only lets in SSH, HTTP and HTTPS; creates the `reel` user; puts the app in /opt/reel and the
+# data in /srv/reel/data; starts everything and checks the app answers.
+# Settings live in /etc/reel/reel.env (the Deploy workflow writes it from GitHub secrets).
+# Your own extra settings go in /etc/reel/local.env, which is never overwritten.
 set -euo pipefail
-apt-get update
-apt-get install -y ffmpeg restic rclone caddy
-id reel >/dev/null 2>&1 || useradd --system --home /srv/reel --shell /usr/sbin/nologin reel
-mkdir -p /opt/reel /srv/reel/data /etc/reel
-chown -R reel:reel /srv/reel
-[ -f /etc/reel/reel.env ] || { cp reel.env.example /etc/reel/reel.env; chmod 600 /etc/reel/reel.env; echo "Edit /etc/reel/reel.env"; }
-cp reel.service reel-backup.service reel-backup.timer /etc/systemd/system/
+cd "$(dirname "$0")"
+DOMAIN="${REEL_DOMAIN:?Set REEL_DOMAIN, e.g. REEL_DOMAIN=share.gigaleads.nl}"
+[ "$(id -u)" = 0 ] || { echo "Run as root (sudo)." >&2; exit 1; }
+export DEBIAN_FRONTEND=noninteractive
+
+. /etc/os-release
+if [ "${ID:-}" != ubuntu ] || [ "${VERSION_ID%%.*}" -lt 24 ]; then
+  echo "WARNING: built and tested for Ubuntu 24.04; this is ${PRETTY_NAME:-unknown}." >&2
+fi
+
+# ---- Packages
+missing=()
+for p in ffmpeg curl ca-certificates gnupg ufw restic rclone sqlite3; do
+  dpkg -s "$p" >/dev/null 2>&1 || missing+=("$p")
+done
+if [ ${#missing[@]} -gt 0 ]; then
+  echo "==> Installing ${missing[*]}"
+  apt-get update -q
+  apt-get install -yq "${missing[@]}"
+fi
+if ! command -v caddy >/dev/null; then
+  echo "==> Installing Caddy (official repository)"
+  curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/gpg.key \
+    | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+  curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt \
+    > /etc/apt/sources.list.d/caddy-stable.list
+  chmod o+r /usr/share/keyrings/caddy-stable-archive-keyring.gpg /etc/apt/sources.list.d/caddy-stable.list
+  apt-get update -q
+  apt-get install -yq caddy
+fi
+
+# ---- User and folders
+id reel >/dev/null 2>&1 || useradd --system --home-dir /srv/reel --shell /usr/sbin/nologin reel
+install -d -o reel -g reel -m 750 /srv/reel /srv/reel/data
+install -d -m 755 /opt/reel
+install -d -m 750 /etc/reel
+chown root:reel /etc/reel && chmod 750 /etc/reel   # reel can read restic.pass (backups), not reel.env
+if [ ! -f /etc/reel/reel.env ]; then
+  install -m 600 reel.env.example /etc/reel/reel.env
+  echo "Created /etc/reel/reel.env from the example. Fill it in (or run the Deploy workflow), then run this again." >&2
+  exit 1
+fi
+chmod 600 /etc/reel/reel.env
+
+# ---- The app: swap in the new binary and web files
+echo "==> Installing the app"
+install -m 755 reel-server /opt/reel/reel-server.new
+mv -f /opt/reel/reel-server.new /opt/reel/reel-server
+rm -rf /opt/reel/site.new /opt/reel/site.old
+cp -r site /opt/reel/site.new
+[ -d /opt/reel/site ] && mv /opt/reel/site /opt/reel/site.old
+mv /opt/reel/site.new /opt/reel/site
+rm -rf /opt/reel/site.old
+install -m 755 backup.sh /opt/reel/backup.sh
+install -m 644 reel.service reel-backup.service reel-backup.timer /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now reel reel-backup.timer
-echo "Next: Caddyfile → /etc/caddy/Caddyfile, cloudflared tunnel (deploy/cloudflared.yml), rclone + restic init."
+systemctl enable --quiet reel reel-backup.timer
+systemctl restart reel
+systemctl start reel-backup.timer
+
+# ---- HTTPS: Caddy gets and renews the certificate for $DOMAIN by itself
+echo "==> Configuring Caddy for $DOMAIN"
+sed "s/{{DOMAIN}}/$DOMAIN/g" Caddyfile > /etc/caddy/Caddyfile.new
+caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile.new >/dev/null
+mv /etc/caddy/Caddyfile.new /etc/caddy/Caddyfile
+systemctl enable --quiet caddy
+systemctl reload-or-restart caddy
+
+# ---- Firewall: SSH (whatever port this session came in on), HTTP, HTTPS
+ssh_port="${SSH_CONNECTION##* }"
+ufw allow "${ssh_port:-22}/tcp" >/dev/null
+ufw allow 22/tcp >/dev/null
+ufw allow 80/tcp >/dev/null
+ufw allow 443 >/dev/null
+ufw status | grep -q "Status: active" || ufw --force enable >/dev/null
+
+# ---- Is it up?
+echo "==> Waiting for the app"
+for _ in $(seq 1 30); do
+  if curl -fsS --max-time 5 http://127.0.0.1:3000/healthz; then
+    echo
+    echo "Gigaleads Share is running. Public address: https://$DOMAIN"
+    exit 0
+  fi
+  sleep 1
+done
+echo "The app didn't come up. Last log lines:" >&2
+journalctl -u reel -n 60 --no-pager >&2
+exit 1

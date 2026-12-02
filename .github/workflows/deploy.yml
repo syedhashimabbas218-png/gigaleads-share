@@ -1,0 +1,187 @@
+name: Deploy
+
+# Builds a release and installs it on the VPS over SSH.
+#   - Runs by itself after CI passes on main, once the secrets below exist (skips quietly before that).
+#   - Or run it by hand: Actions → Deploy → Run workflow. Without the VPS secrets a manual run only
+#     builds the release (a quick way to check the build) and says which secrets are missing.
+#
+# Repository secrets (Settings → Secrets and variables → Actions):
+#   VPS_HOST              the server's IP address
+#   VPS_SSH_KEY           private key whose public half is in the server's /root/.ssh/authorized_keys
+#   GOOGLE_CLIENT_ID      OAuth client (Web application) for Sign in with Google
+#   GOOGLE_CLIENT_SECRET
+#   DEEPGRAM_API_KEY      transcription (optional: no key, no AI overview)
+#   ANTHROPIC_API_KEY     summaries (optional)
+#   VPS_KNOWN_HOSTS       optional: the server's ssh-keyscan line, to pin its host key
+#   ALERT_WEBHOOK_URL     optional: Google Chat webhook for disk alerts
+# Optional repository variables: DOMAIN (default share.gigaleads.nl), ALLOWED_EMAIL_DOMAINS
+# (default gigaleads.nl), DEEPGRAM_LANGUAGE, VPS_USER (default root), VPS_PORT (default 22).
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+      missing: ${{ steps.check.outputs.missing }}
+    steps:
+      - name: Check the deploy secrets
+        id: check
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+        run: |
+          missing=""
+          for s in VPS_HOST VPS_SSH_KEY GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET; do
+            if [ -z "${!s}" ]; then missing="$missing $s"; fi
+          done
+          if [ -z "$missing" ]; then echo "ready=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          echo "ready=false" >> "$GITHUB_OUTPUT"
+          echo "missing=$missing" >> "$GITHUB_OUTPUT"
+          echo "::notice::Not deploying: missing secrets$missing"
+
+  deploy:
+    needs: check
+    # A manual run builds even without the VPS secrets; only the shipping steps need them.
+    if: needs.check.outputs.ready == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment:
+      name: production
+      url: https://${{ vars.DOMAIN || 'share.gigaleads.nl' }}
+    env:
+      DOMAIN: ${{ vars.DOMAIN || 'share.gigaleads.nl' }}
+      VPS_USER: ${{ vars.VPS_USER || 'root' }}
+      VPS_PORT: ${{ vars.VPS_PORT || '22' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-leptos@0.3.12
+
+      - name: Build the release
+        run: deploy/build-release.sh
+
+      - name: Write the server settings
+        if: needs.check.outputs.ready == 'true'
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          DEEPGRAM_API_KEY: ${{ secrets.DEEPGRAM_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+          ALLOWED_EMAIL_DOMAINS: ${{ vars.ALLOWED_EMAIL_DOMAINS || 'gigaleads.nl' }}
+          DEEPGRAM_LANGUAGE: ${{ vars.DEEPGRAM_LANGUAGE }}
+        run: |
+          umask 077
+          # Pasted secrets sometimes carry a trailing newline or spaces; settings are one line each.
+          clean() { printf '%s' "$1" | tr -d '\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
+          put() { local v; v="$(clean "$2")"; if [ -n "$v" ]; then printf '%s=%s\n' "$1" "$v"; fi; }
+          {
+            echo "# Written by the Deploy workflow on $(date -u +%FT%TZ) from GitHub secrets. Don't edit:"
+            echo "# it's replaced on every deploy. Put your own settings in /etc/reel/local.env."
+            put DATA_DIR /srv/reel/data
+            put APP_ORIGIN "https://$DOMAIN"
+            put WATCH_ORIGIN "https://$DOMAIN"
+            put MEDIA_ORIGIN "https://$DOMAIN"
+            put AUTH_MODE google
+            put GOOGLE_CLIENT_ID "$GOOGLE_CLIENT_ID"
+            put GOOGLE_CLIENT_SECRET "$GOOGLE_CLIENT_SECRET"
+            put ALLOWED_EMAIL_DOMAINS "$ALLOWED_EMAIL_DOMAINS"
+            put DEEPGRAM_API_KEY "$DEEPGRAM_API_KEY"
+            put DEEPGRAM_LANGUAGE "$DEEPGRAM_LANGUAGE"
+            put ANTHROPIC_API_KEY "$ANTHROPIC_API_KEY"
+            put ALERT_WEBHOOK_URL "$ALERT_WEBHOOK_URL"
+            put MEDIA_URL_TTL_SECS 21600
+            put TRANSCODE_PRESET veryfast
+            put TRANSCODE_CRF 28
+            put LEPTOS_SITE_ROOT /opt/reel/site
+            put LEPTOS_SITE_PKG_DIR pkg
+            put LEPTOS_SITE_ADDR 127.0.0.1:3000
+            put LEPTOS_OUTPUT_NAME reel
+            put LEPTOS_ENV PROD
+            put RUST_LOG info
+          } > "$RUNNER_TEMP/reel.env"
+
+      - name: Set up SSH
+        if: needs.check.outputs.ready == 'true'
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          host="$(printf '%s' "$VPS_HOST" | tr -d '\r\n ')"
+          if [ -n "$VPS_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -T 20 -p "$VPS_PORT" "$host" > ~/.ssh/known_hosts 2>/dev/null
+            echo "::notice::Server host key (save as the VPS_KNOWN_HOSTS secret to pin it):"
+            cat ~/.ssh/known_hosts
+          fi
+          {
+            echo "Host vps"
+            echo "  HostName $host"
+            echo "  Port $VPS_PORT"
+            echo "  User $VPS_USER"
+            echo "  IdentityFile ~/.ssh/deploy_key"
+            echo "  IdentitiesOnly yes"
+            echo "  StrictHostKeyChecking yes"
+            echo "  ServerAliveInterval 15"
+          } > ~/.ssh/config
+          ssh vps true
+
+      - name: Install on the server
+        if: needs.check.outputs.ready == 'true'
+        run: |
+          sudo=""; [ "$VPS_USER" = root ] || sudo="sudo -n"
+          tar -C dist -czf - . | ssh vps "rm -rf ~/reel-release && mkdir -p ~/reel-release && tar -C ~/reel-release -xzf -"
+          ssh vps "$sudo sh -c 'umask 077 && mkdir -p /etc/reel && cat > /etc/reel/reel.env.new && mv /etc/reel/reel.env.new /etc/reel/reel.env'" < "$RUNNER_TEMP/reel.env"
+          ssh vps "$sudo env REEL_DOMAIN=$DOMAIN bash ~/reel-release/install.sh"
+
+      - name: Check the public address
+        if: needs.check.outputs.ready == 'true'
+        run: |
+          for _ in $(seq 1 20); do
+            if curl -fsS --max-time 10 "https://$DOMAIN/healthz"; then
+              echo; echo "Live at https://$DOMAIN"; exit 0
+            fi
+            sleep 6
+          done
+          echo "::warning::The app is running on the server, but https://$DOMAIN isn't reachable yet. Check that the DNS A record for $DOMAIN points at the server; Caddy gets the HTTPS certificate as soon as it does."
+
+      - name: Built, not deployed
+        if: needs.check.outputs.ready != 'true'
+        env:
+          MISSING: ${{ needs.check.outputs.missing }}
+        run: echo "::warning::The release built fine but wasn't deployed. Add these repository secrets, then run Deploy again:$MISSING"
+
+      - name: Clean up
+        if: always()
+        run: rm -f ~/.ssh/deploy_key "$RUNNER_TEMP/reel.env"

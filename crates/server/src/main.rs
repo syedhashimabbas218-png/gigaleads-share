@@ -3,6 +3,7 @@
 //! told apart by hostname (see `site.rs`).
 
 mod api;
+mod auth;
 mod site;
 
 use axum::{routing::get, Router};
@@ -37,6 +38,7 @@ async fn main() -> anyhow::Result<()> {
 
     let app = Router::new()
         .merge(api::routes(&state))
+        .merge(auth::routes())
         .route("/healthz", get(api::health))
         .leptos_routes_with_context(&state, routes, || (), {
             let options = leptos_options.clone();

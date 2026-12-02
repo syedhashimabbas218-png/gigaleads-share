@@ -10,33 +10,40 @@ binary, file paths and service names), which nobody sees.
 ## How it fits together
 
 ```
- Team (web app + Chrome extension)      Outside viewers
-         │ loom.example.com                     │ watch.example.com
-         ▼                                      ▼
- Cloudflare Access + Google login       public: share pages only
-         └─────────────────┬────────────────────┘
-                           ▼
-        Cloudflare Tunnel (pages, API, uploads)
-                           ▼
- ┌─────────────────── Contabo VPS ───────────────────┐
- │  One Rust app: axum + Leptos                      │
- │   • pages + API          • SQLite (metadata)      │
- │   • job runner → FFmpeg  • /data: all videos      │
- │   • Caddy (TLS) for media.example.com             │
- └───────┬───────────────────────────┬───────────────┘
-         │ signed, expiring links    │ every 4 hours
-         ▼                           ▼
- Browsers play video          restic → Google Shared Drive
- straight from the VPS        (encrypted backups)
+ Team (web app + Chrome extension)          Outside viewers
+                 │                                │
+                 └──────── share.gigaleads.nl ────┘
+                                  │ HTTPS (Caddy, automatic certificate)
+ ┌──────────────────────── Contabo VPS ────────────────────────┐
+ │  One Rust app: axum + Leptos                                │
+ │   • /auth/*  Sign in with Google (Workspace accounts only)  │
+ │   • /s/*     public share pages        • SQLite (metadata)  │
+ │   • /m/*     video files, signed links • /srv/reel/data     │
+ │   • the rest: team app + API           • FFmpeg job runner  │
+ └──────────────┬──────────────────────────────┬───────────────┘
+                │ Deepgram + Claude (AI)       │ every 4 hours
+                ▼                              ▼
+       transcripts, summaries        restic → Google Shared Drive
+                                     (plus Contabo auto-backups)
 ```
 
-One binary serves three hostnames and enforces what each may do (`crates/server/src/site.rs`):
+One address, routed by path (`crates/server/src/site.rs`):
 
-| Host | Serves | Access |
+| Paths | Serves | Access |
 |---|---|---|
-| `APP_ORIGIN` (loom.) | library, recorder, video pages, API | Cloudflare Access JWT, verified by the app |
-| `WATCH_ORIGIN` (watch.) | `/s/<token>` share pages, their thumbnail and the public API | public |
-| `MEDIA_ORIGIN` (media.) | `/m/<id>/<file>` video files | HMAC-signed URLs that expire |
+| `/auth/…` | login page, Google sign-in, sign-out | anyone |
+| `/s/<token>`, `/api/public/…`, `/pkg/…`, `/assets/…` | share pages, their thumbnail, the public API, static files | public |
+| `/m/<id>/<file>` | video files, thumbnails, captions | HMAC-signed URLs that expire |
+| everything else | library, recorder, video pages, API | signed-in team member |
+
+**Sign-in** is "Sign in with Google" (OpenID Connect, `crates/core/src/google.rs`). The app checks the ID
+token's signature against Google's keys, the audience, the issuer, the nonce, that the email is verified, and
+that the account belongs to `ALLOWED_EMAIL_DOMAINS` (the Workspace `hd` claim, so personal Gmail accounts are
+refused). The session is an HttpOnly cookie that lasts 30 days and renews while you use it; the database
+stores only its hash. Changes (POST/PUT/DELETE) from other sites are refused.
+
+For local development the same binary can also serve three hostnames (`app.`, `watch.`, `media.localhost`),
+each limited to its own part.
 
 ### Recording flow
 1. **Start**: the browser asks the server to create the video, so the link exists before the first frame.
@@ -97,13 +104,14 @@ the transcript or download it as `.txt` or `.srt` subtitles.
 
 | Path | What |
 |---|---|
-| `crates/core` | Server-only: config, SQLite models, storage, signed URLs, Access JWT verification, FFmpeg jobs |
+| `crates/core` | Server-only: config, SQLite models, storage, signed URLs, Google sign-in and sessions, FFmpeg jobs |
 | `crates/app` | Leptos UI (server-rendered + hydrated), server functions, `js/recorder.js` |
 | `crates/frontend` | WebAssembly entry point (hydration) |
-| `crates/server` | axum binary: host routing, auth guard, upload API, media serving |
+| `crates/server` | axum binary: path/host routing, auth guard, login pages, upload API, media serving |
 | `migrations/` | SQLite schema |
 | `extension/` | Chrome extension (launcher), see `extension/README.md` |
-| `deploy/` | systemd units, Caddyfile, Cloudflare Tunnel config, backup script, release build |
+| `deploy/` | VPS install script, systemd units, Caddyfile, backup script, release build |
+| `.github/workflows/` | CI (tests), Deploy (build + install on the VPS), Live AI check |
 | `tests/e2e/` | Playwright tests that record through the real UI |
 
 ## Local development
@@ -129,6 +137,9 @@ cargo test -p reel-app --features ssr         # formatting
 node tests/e2e/record.cjs                      # needs the server running and Playwright + Chromium
 node tests/e2e/extension.cjs
 
+# Google sign-in on one address, against the mock Google (settings in .env.example):
+LOGIN=google APP_ORIGIN=http://share.localhost:3000 node tests/e2e/record.cjs
+
 # AI overview end-to-end, against a strict local mock of Workers AI + the Anthropic API:
 node tests/e2e/mock-ai.cjs &                   # then start the server with the mock settings from .env.example
 EXPECT_AI=1 node tests/e2e/record.cjs                              # Workers AI path
@@ -142,7 +153,9 @@ tests/real-transcribe.sh
 following:
 - The link exists right after stop and the video plays at the right length.
 - The library shows the video with a thumbnail.
-- Public sharing works, and the public host can't reach the library.
+- Public sharing works, and outsiders can't reach the library.
+- With `LOGIN=google`: signed-out visitors land on the login page, non-company accounts are refused,
+  the API needs a session, cross-site writes are blocked, and sign-out ends the session.
 - Crash recovery finishes an interrupted upload.
 - No JavaScript or hydration errors are logged.
 
@@ -153,10 +166,10 @@ All settings are environment variables. See `.env.example` (dev) and `deploy/ree
 
 | Variable | Purpose |
 |---|---|
-| `APP_ORIGIN`, `WATCH_ORIGIN`, `MEDIA_ORIGIN` | the three hostnames |
-| `AUTH_MODE` | `dev` or `cloudflare-access` |
-| `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD` | which Access application's tokens to accept |
-| `ALLOWED_EMAIL_DOMAINS` | extra check on top of the Access policy |
+| `APP_ORIGIN`, `WATCH_ORIGIN`, `MEDIA_ORIGIN` | all `https://share.gigaleads.nl` in production (one address) |
+| `AUTH_MODE` | `google` in production, `dev` locally (`cloudflare-access` is still supported) |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | the OAuth client for Sign in with Google |
+| `ALLOWED_EMAIL_DOMAINS` | Workspace domains that may sign in (`gigaleads.nl`) |
 | `DATA_DIR` | videos, database, generated keys |
 | `ALERT_WEBHOOK_URL` | Google Chat webhook for "disk 80% full" alerts |
 | `DEEPGRAM_API_KEY`, `DEEPGRAM_LANGUAGE` | Deepgram transcription (preferred when set) |
@@ -166,22 +179,59 @@ All settings are environment variables. See `.env.example` (dev) and `deploy/ree
 
 ## Deploying to the VPS
 
-1. **Build:** `deploy/build-release.sh`, then copy `dist/` and `deploy/*` to the server.
-2. **Install:** `sudo ./install.sh` installs FFmpeg, restic, rclone and Caddy, creates the `reel`
-   user, and enables the service and the backup timer. Edit `/etc/reel/reel.env`.
-3. **Cloudflare Tunnel** (`deploy/cloudflared.yml`): connect `loom.` and `watch.` to `127.0.0.1:3000`.
-4. **Cloudflare Access:** add a self-hosted application for `loom.` only, with Google Workspace as
-   the identity provider and a policy for your domain. Copy the team domain and AUD tag into
-   `reel.env`.
-5. **Media host:** DNS `media.` → VPS IP (DNS only, not proxied), with `deploy/Caddyfile` in
-   `/etc/caddy/Caddyfile`. Firewall: allow 80 and 443 only, plus SSH from where you need it.
-6. **Backups:** configure the rclone `gdrive` remote (a service account on a Shared Drive), then
-   `restic init`. See the comments in `deploy/backup.sh`. Contabo auto-backups stay on as the
-   first line of defence.
-7. **Health:** `GET /healthz` reports database status and disk usage, for an uptime monitor.
+Production is one address, **https://share.gigaleads.nl**, on one Contabo VPS. GitHub Actions builds and
+installs it (`.github/workflows/deploy.yml`); after the first setup, every push to `main` that passes CI
+is deployed automatically.
 
-To add storage later, upgrade the Contabo plan, grow the filesystem, and restart. Everything lives
-under `DATA_DIR`, with paths relative to it.
+### One-time setup
+1. **VPS:** Ubuntu 24.04, EU region, at least 4 vCPU / 8 GB RAM, auto-backups on. Note its IP address.
+2. **DNS:** an `A` record `share.gigaleads.nl` → the VPS IP (if the domain is on Cloudflare: "DNS only",
+   grey cloud).
+3. **Deploy key:** on your laptop, `ssh-keygen -t ed25519 -f gigaleads-deploy -N ""`. Add the contents of
+   `gigaleads-deploy.pub` to the VPS: `ssh-copy-id -i gigaleads-deploy.pub root@<VPS IP>` (or paste it
+   into `/root/.ssh/authorized_keys`).
+4. **Google sign-in:** in the Google Cloud console, signed in with your Workspace account:
+   - Create a project "Gigaleads Share".
+   - APIs & Services → OAuth consent screen: user type **Internal**, app name "Gigaleads Share".
+   - Credentials → Create credentials → OAuth client ID → **Web application**. Authorized redirect URI:
+     `https://share.gigaleads.nl/auth/callback`. Copy the client ID and secret.
+5. **GitHub secrets** (repo → Settings → Secrets and variables → Actions → New repository secret):
+
+   | Secret | Value |
+   |---|---|
+   | `VPS_HOST` | the VPS IP address |
+   | `VPS_SSH_KEY` | the whole contents of the private key file `gigaleads-deploy` |
+   | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | from step 4 |
+   | `DEEPGRAM_API_KEY`, `ANTHROPIC_API_KEY` | already added |
+   | `ALERT_WEBHOOK_URL` | optional: Google Chat webhook for disk alerts |
+
+   Optional repository *variables*: `DOMAIN` (default `share.gigaleads.nl`), `ALLOWED_EMAIL_DOMAINS`
+   (default `gigaleads.nl`), `DEEPGRAM_LANGUAGE` (`nl`, `en` or `multi`; default: detect per video).
+6. **Deploy:** Actions → **Deploy** → Run workflow. The first run takes about 15 minutes (it compiles
+   everything; later runs reuse the cache). It installs FFmpeg, Caddy and a firewall (SSH, HTTP, HTTPS
+   only), the app as a systemd service, and checks that it answers. Caddy gets the HTTPS certificate as
+   soon as DNS points at the server.
+
+The run log prints the server's SSH host key; save that line as the `VPS_KNOWN_HOSTS` secret to pin it.
+
+### On the server
+| What | Where |
+|---|---|
+| App binary and web files | `/opt/reel` |
+| Videos, database, generated signing key | `/srv/reel/data` |
+| Settings (written by each deploy) | `/etc/reel/reel.env` |
+| Your own extra settings (never overwritten) | `/etc/reel/local.env` |
+| Logs | `journalctl -u reel -f`, `journalctl -u caddy` |
+| Health | `https://share.gigaleads.nl/healthz` (database status and disk usage, for an uptime monitor) |
+
+**Backups:** Contabo's auto-backups are the first line. For the off-site copy on a Google Shared Drive, follow
+the comments at the top of `deploy/backup.sh` (rclone remote + `restic init`). The timer is already installed
+and starts backing up every 4 hours once `/etc/reel/restic.pass` exists.
+
+**More storage:** upgrade the Contabo plan, grow the filesystem, restart. Everything lives under `/srv/reel/data`.
+
+**Manual install** (without GitHub Actions): `deploy/build-release.sh`, copy `dist/` to the server, write
+`/etc/reel/reel.env` (see `deploy/reel.env.example`), then `sudo REEL_DOMAIN=share.gigaleads.nl ./install.sh`.
 
 ## Status and next steps
 
@@ -192,9 +242,9 @@ Done:
 - Library and video page: rename, the three visibility levels, copy links, reset the public link,
   delete.
 - Public share pages with link previews.
-- Security: host isolation, Access JWT verification and signed media URLs.
+- Security: Sign in with Google (Workspace accounts only), path isolation and signed media URLs.
 - Chrome extension launcher with policy-based setup.
-- Ops: deploy files, backups, disk alerts.
+- Ops: one-click deploy from GitHub Actions, HTTPS, firewall, backups, disk alerts.
 
 Also done:
 - The AI overview: transcript, captions, summary, chapters, action items and a suggested title.
@@ -202,8 +252,8 @@ Also done:
 - Comments, including optional guest comments on public links.
 - Transcript search and downloads.
 
-The AI features were tested against strict mock APIs. They haven't been run against the real Deepgram,
-Cloudflare or Anthropic APIs yet.
+The AI features were tested against strict mock APIs, and the Live AI check workflow confirmed the real
+Deepgram and Anthropic keys work.
 
 Next:
 - Removing filler words automatically (Whisper already returns word timings).
@@ -215,5 +265,5 @@ Known limits:
 - The recorder targets Chrome/Edge. Firefox and Safari can record, but the camera bubble only
   appears in the page.
 - The bubble is captured only when you share the entire screen.
-- There's no upload rate limiting. It's fine for a 10-person team behind Access, but worth adding
-  before wider use.
+- There's no upload rate limiting. It's fine for a 10-person team behind Google sign-in, but worth
+  adding before wider use.

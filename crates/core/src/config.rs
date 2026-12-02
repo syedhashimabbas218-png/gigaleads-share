@@ -8,6 +8,20 @@ pub enum AuthMode {
     /// Production: Cloudflare Access in front of the app host. We verify the
     /// `Cf-Access-Jwt-Assertion` header ourselves instead of trusting the network.
     CloudflareAccess { team_domain: String, audience: String },
+    /// Production without a proxy: "Sign in with Google", limited to ALLOWED_EMAIL_DOMAINS
+    /// (checked against the Google Workspace `hd` claim).
+    Google(GoogleConfig),
+}
+
+#[derive(Clone, Debug)]
+pub struct GoogleConfig {
+    pub client_id: String,
+    pub client_secret: String,
+    /// Overridable for tests; defaults are Google's real endpoints.
+    pub auth_url: String,
+    pub token_url: String,
+    pub jwks_url: String,
+    pub issuers: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -95,17 +109,34 @@ impl Config {
                 audience: var("CF_ACCESS_AUD")
                     .ok_or_else(|| anyhow::anyhow!("CF_ACCESS_AUD is required when AUTH_MODE=cloudflare-access"))?,
             },
-            other => anyhow::bail!("unknown AUTH_MODE {other:?} (use dev or cloudflare-access)"),
+            "google" => AuthMode::Google(GoogleConfig {
+                client_id: var("GOOGLE_CLIENT_ID").ok_or_else(|| anyhow::anyhow!("GOOGLE_CLIENT_ID is required when AUTH_MODE=google"))?,
+                client_secret: var("GOOGLE_CLIENT_SECRET")
+                    .ok_or_else(|| anyhow::anyhow!("GOOGLE_CLIENT_SECRET is required when AUTH_MODE=google"))?,
+                auth_url: var("GOOGLE_AUTH_URL").unwrap_or_else(|| "https://accounts.google.com/o/oauth2/v2/auth".into()),
+                token_url: var("GOOGLE_TOKEN_URL").unwrap_or_else(|| "https://oauth2.googleapis.com/token".into()),
+                jwks_url: var("GOOGLE_JWKS_URL").unwrap_or_else(|| "https://www.googleapis.com/oauth2/v3/certs".into()),
+                issuers: match var("GOOGLE_ISSUER") {
+                    Some(i) => vec![i],
+                    None => vec!["https://accounts.google.com".into(), "accounts.google.com".into()],
+                },
+            }),
+            other => anyhow::bail!("unknown AUTH_MODE {other:?} (use dev, google or cloudflare-access)"),
         };
+        let allowed_email_domains: Vec<String> = var("ALLOWED_EMAIL_DOMAINS")
+            .map(|v| v.split(',').map(|d| d.trim().trim_start_matches('@').to_lowercase()).filter(|d| !d.is_empty()).collect())
+            .unwrap_or_default();
+        if matches!(auth_mode, AuthMode::Google(_)) && allowed_email_domains.is_empty() {
+            // Without this, any Google account could sign in if the OAuth app weren't "Internal".
+            anyhow::bail!("ALLOWED_EMAIL_DOMAINS is required when AUTH_MODE=google (e.g. gigaleads.nl)");
+        }
         Ok(Self {
             data_dir: PathBuf::from(var("DATA_DIR").unwrap_or_else(|| "./data".into())),
             app_origin: trim_origin(var("APP_ORIGIN").unwrap_or_else(|| "http://app.localhost:3000".into())),
             watch_origin: trim_origin(var("WATCH_ORIGIN").unwrap_or_else(|| "http://watch.localhost:3000".into())),
             media_origin: trim_origin(var("MEDIA_ORIGIN").unwrap_or_else(|| "http://media.localhost:3000".into())),
             auth_mode,
-            allowed_email_domains: var("ALLOWED_EMAIL_DOMAINS")
-                .map(|v| v.split(',').map(|d| d.trim().trim_start_matches('@').to_lowercase()).filter(|d| !d.is_empty()).collect())
-                .unwrap_or_default(),
+            allowed_email_domains,
             media_signing_key: var("MEDIA_SIGNING_KEY"),
             media_url_ttl_secs: var("MEDIA_URL_TTL_SECS").and_then(|v| v.parse().ok()).unwrap_or(6 * 3600),
             ffmpeg_bin: var("FFMPEG_BIN").unwrap_or_else(|| "ffmpeg".into()),
@@ -131,6 +162,16 @@ impl Config {
                 summary_model: var("AI_SUMMARY_MODEL").unwrap_or_else(|| "claude-haiku-5-5".into()),
             },
         })
+    }
+
+    /// One hostname for everything (team app, share pages, video files), routed by path.
+    pub fn single_host(&self) -> bool {
+        let app = Self::host_of(&self.app_origin);
+        app == Self::host_of(&self.watch_origin) && app == Self::host_of(&self.media_origin)
+    }
+
+    pub fn is_https(&self) -> bool {
+        self.app_origin.starts_with("https://")
     }
 
     /// Host[:port] part of an origin, lowercased. Used to route requests by Host header.
