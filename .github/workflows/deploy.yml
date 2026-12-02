@@ -160,9 +160,12 @@ jobs:
       - name: Install on the server
         if: needs.check.outputs.ready == 'true'
         run: |
+          # $sudo and $DOMAIN are meant to expand here, before ssh (hence the SC2029 notes).
           sudo=""; [ "$VPS_USER" = root ] || sudo="sudo -n"
           tar -C dist -czf - . | ssh vps "rm -rf ~/reel-release && mkdir -p ~/reel-release && tar -C ~/reel-release -xzf -"
+          # shellcheck disable=SC2029
           ssh vps "$sudo sh -c 'umask 077 && mkdir -p /etc/reel && cat > /etc/reel/reel.env.new && mv /etc/reel/reel.env.new /etc/reel/reel.env'" < "$RUNNER_TEMP/reel.env"
+          # shellcheck disable=SC2029
           ssh vps "$sudo env REEL_DOMAIN=$DOMAIN bash ~/reel-release/install.sh"
 
       - name: Check the public address
