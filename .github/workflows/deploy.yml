@@ -1,9 +1,13 @@
 name: Deploy
 
 # Builds a release and installs it on the VPS over SSH.
-#   - Runs by itself after CI passes on main, once the secrets below exist (skips quietly before that).
+#   - Runs by itself after CI passes on main, once the secrets below exist and the address's DNS
+#     points at the server (skips quietly before that).
 #   - Or run it by hand: Actions → Deploy → Run workflow. Without the VPS secrets a manual run only
 #     builds the release (a quick way to check the build) and says which secrets are missing.
+#   - "Preview" (manual runs only): before DNS and Google sign-in exist, serves the app at
+#     https://<server IP as a-b-c-d>.sslip.io with the team app behind a password. Needs only
+#     VPS_HOST and VPS_SSH_KEY. A normal run later switches the server to the real address.
 #
 # Repository secrets (Settings → Secrets and variables → Actions):
 #   VPS_HOST              the server's IP address
@@ -19,6 +23,11 @@ name: Deploy
 
 on:
   workflow_dispatch:
+    inputs:
+      preview:
+        description: "Preview on the server's IP (https://<ip>.sslip.io) behind a password: no DNS or Google sign-in needed"
+        type: boolean
+        default: false
   workflow_run:
     workflows: [CI]
     types: [completed]
@@ -42,15 +51,29 @@ jobs:
       - name: Check the deploy secrets
         id: check
         env:
+          PREVIEW: ${{ inputs.preview && 'true' || 'false' }}
+          DOMAIN: ${{ vars.DOMAIN || 'share.gigaleads.nl' }}
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
         run: |
           missing=""
-          for s in VPS_HOST VPS_SSH_KEY GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET; do
+          needed="VPS_HOST VPS_SSH_KEY"
+          if [ "$PREVIEW" != true ]; then needed="$needed GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET"; fi
+          for s in $needed; do
             if [ -z "${!s}" ]; then missing="$missing $s"; fi
           done
+          if [ -z "$missing" ] && [ "$GITHUB_EVENT_NAME" = workflow_run ]; then
+            # Automatic deploys wait until the real address points at the server, so they can't
+            # replace a preview (or install a site nobody can reach) before DNS is set up.
+            resolved="$(getent ahostsv4 "$DOMAIN" | awk 'NR==1 {print $1}')"
+            if [ "$resolved" != "$(printf '%s' "$VPS_HOST" | tr -d '\r\n ')" ]; then
+              echo "ready=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::Not deploying automatically: $DOMAIN doesn't point at the server yet. Run Deploy by hand to deploy anyway."
+              exit 0
+            fi
+          fi
           if [ -z "$missing" ]; then echo "ready=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           echo "ready=false" >> "$GITHUB_OUTPUT"
           echo "missing=$missing" >> "$GITHUB_OUTPUT"
@@ -64,9 +87,9 @@ jobs:
     timeout-minutes: 60
     environment:
       name: production
-      url: https://${{ vars.DOMAIN || 'share.gigaleads.nl' }}
+      url: ${{ steps.target.outputs.url }}
     env:
-      DOMAIN: ${{ vars.DOMAIN || 'share.gigaleads.nl' }}
+      PREVIEW: ${{ inputs.preview && 'true' || 'false' }}
       VPS_USER: ${{ vars.VPS_USER || 'root' }}
       VPS_PORT: ${{ vars.VPS_PORT || '22' }}
     steps:
@@ -82,6 +105,20 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-leptos@0.3.12
+
+      - name: Pick the address
+        id: target
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          CONFIGURED_DOMAIN: ${{ vars.DOMAIN || 'share.gigaleads.nl' }}
+        run: |
+          if [ "$PREVIEW" = true ]; then
+            domain="$(printf '%s' "$VPS_HOST" | tr -d '\r\n ' | tr . -).sslip.io"
+          else
+            domain="$CONFIGURED_DOMAIN"
+          fi
+          echo "DOMAIN=$domain" >> "$GITHUB_ENV"
+          echo "url=https://$domain" >> "$GITHUB_OUTPUT"
 
       - name: Build the release
         run: deploy/build-release.sh
@@ -108,9 +145,15 @@ jobs:
             put APP_ORIGIN "https://$DOMAIN"
             put WATCH_ORIGIN "https://$DOMAIN"
             put MEDIA_ORIGIN "https://$DOMAIN"
-            put AUTH_MODE google
-            put GOOGLE_CLIENT_ID "$GOOGLE_CLIENT_ID"
-            put GOOGLE_CLIENT_SECRET "$GOOGLE_CLIENT_SECRET"
+            if [ "$PREVIEW" = true ]; then
+              # Preview: Caddy asks for a password; everyone inside is one shared preview user.
+              put AUTH_MODE dev
+              put DEV_USER_EMAIL "preview@$(clean "${ALLOWED_EMAIL_DOMAINS%%,*}")"
+            else
+              put AUTH_MODE google
+              put GOOGLE_CLIENT_ID "$GOOGLE_CLIENT_ID"
+              put GOOGLE_CLIENT_SECRET "$GOOGLE_CLIENT_SECRET"
+            fi
             put ALLOWED_EMAIL_DOMAINS "$ALLOWED_EMAIL_DOMAINS"
             put DEEPGRAM_API_KEY "$DEEPGRAM_API_KEY"
             put DEEPGRAM_LANGUAGE "$DEEPGRAM_LANGUAGE"
@@ -166,14 +209,18 @@ jobs:
           # shellcheck disable=SC2029
           ssh vps "$sudo sh -c 'umask 077 && mkdir -p /etc/reel && cat > /etc/reel/reel.env.new && mv /etc/reel/reel.env.new /etc/reel/reel.env'" < "$RUNNER_TEMP/reel.env"
           # shellcheck disable=SC2029
-          ssh vps "$sudo env REEL_DOMAIN=$DOMAIN bash ~/reel-release/install.sh"
+          ssh vps "$sudo env REEL_DOMAIN=$DOMAIN REEL_PREVIEW=$PREVIEW bash ~/reel-release/install.sh"
 
       - name: Check the public address
         if: needs.check.outputs.ready == 'true'
         run: |
           for _ in $(seq 1 20); do
             if curl -fsS --max-time 10 "https://$DOMAIN/healthz"; then
-              echo; echo "Live at https://$DOMAIN"; exit 0
+              echo; echo "Live at https://$DOMAIN"
+              if [ "$PREVIEW" = true ]; then
+                echo "::notice::Preview is live at https://$DOMAIN. User: team. Password: on the server in /etc/reel/preview-password (ssh in and run: cat /etc/reel/preview-password)."
+              fi
+              exit 0
             fi
             sleep 6
           done

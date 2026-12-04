@@ -1,0 +1,19 @@
+# Temporary preview before DNS and Google sign-in are set up. install.sh uses this instead of
+# Caddyfile when the Deploy workflow runs with "preview" ticked. {{DOMAIN}} is the server's IP
+# as an sslip.io name (77.216.191.186 → 77-216-191-186.sslip.io), which resolves to the IP with
+# no DNS setup, so Caddy can still get a real HTTPS certificate (recording needs HTTPS).
+#
+# The team app is behind a password (user "team", password in /etc/reel/preview-password).
+# Share links, video files and static files stay public, as they will be in production.
+
+{{DOMAIN}} {
+	encode zstd gzip
+	header -Server
+	@team not path /s/* /api/public/* /m/* /pkg/* /assets/* /favicon.ico /robots.txt /healthz
+	basic_auth @team {
+		team {{PASSWORD_HASH}}
+	}
+	reverse_proxy 127.0.0.1:3000 {
+		flush_interval -1
+	}
+}

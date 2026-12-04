@@ -68,7 +68,9 @@ async function videoInfo(page) {
     ],
   });
   const scale = Number(process.env.SCALE || 1);
-  const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 }, deviceScaleFactor: scale });
+  // PREVIEW_USER/PREVIEW_PASS: the team signs in to the password-protected preview (Caddyfile.preview).
+  const teamCreds = process.env.PREVIEW_USER ? { httpCredentials: { username: process.env.PREVIEW_USER, password: process.env.PREVIEW_PASS || '' } } : {};
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 }, deviceScaleFactor: scale, ...teamCreds });
   await ctx.grantPermissions(['camera', 'microphone', 'clipboard-read', 'clipboard-write'], { origin: APP });
   const errors = [];
 
@@ -280,7 +282,7 @@ async function videoInfo(page) {
   check('guest can comment on the public link', /guest/.test(await guestComment.innerText()) && (await pub.locator('.comment').count()) === 2);
   await pub.screenshot({ path: path.join(SHOTS, '07b-public-comments.png') });
   const leak = await pub.goto(publicUrl.replace(/\/s\/.*/, '/'));
-  const leakBlocked = leak.status() === 404 || /\/auth\/login/.test(pub.url());
+  const leakBlocked = leak.status() === 404 || leak.status() === 401 || /\/auth\/login/.test(pub.url());
   check('outsiders cannot reach the library', leakBlocked, `status ${leak.status()} at ${pub.url()}`);
   await pub.goto(publicUrl);
   await pub.waitForTimeout(500);
@@ -296,7 +298,9 @@ async function videoInfo(page) {
   check('library card shows comment count', countBadge.trim() === '2', countBadge);
 
   if (process.env.EXPECT_AI) {
-    // Transcript search finds words that are only spoken, not in the title.
+    // Transcript search finds words that are only spoken, not in the title. Wait for the app to
+    // finish loading first: typing before hydration isn't seen by the search box.
+    await page.waitForLoadState('networkidle');
     await page.getByLabel('Search videos').fill('friday');
     const hit = page.locator('.vhit').first();
     await hit.waitFor({ timeout: 5000 });

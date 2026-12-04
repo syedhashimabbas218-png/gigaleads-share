@@ -214,6 +214,13 @@ is deployed automatically.
 
 The run log prints the server's SSH host key; save that line as the `VPS_KNOWN_HOSTS` secret to pin it.
 
+**Preview before DNS and Google sign-in:** run Deploy by hand with **preview** ticked. It needs only
+`VPS_HOST` and `VPS_SSH_KEY`, and serves the app at `https://<server IP with dashes>.sslip.io` (a free
+name that points at the IP, so HTTPS and recording work). The team app asks for user `team` and the
+password in `/etc/reel/preview-password` on the server; share links stay public. A normal Deploy run
+switches the server to the real address. Automatic deploys wait until the real address points at the
+server, so they never replace a preview.
+
 ### On the server
 | What | Where |
 |---|---|

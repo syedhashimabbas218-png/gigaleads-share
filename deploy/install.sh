@@ -4,6 +4,9 @@
 #
 #   sudo REEL_DOMAIN=share.gigaleads.nl ./install.sh      (from the unpacked dist/ folder)
 #
+# With REEL_PREVIEW=true it sets up a password-protected preview instead (Caddyfile.preview), for
+# use before DNS and Google sign-in exist.
+#
 # What it does: installs FFmpeg, Caddy (HTTPS), restic + rclone (backups) and a firewall that
 # only lets in SSH, HTTP and HTTPS; creates the `reel` user; puts the app in /opt/reel and the
 # data in /srv/reel/data; starts everything and checks the app answers.
@@ -12,6 +15,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 DOMAIN="${REEL_DOMAIN:?Set REEL_DOMAIN, e.g. REEL_DOMAIN=share.gigaleads.nl}"
+PREVIEW="${REEL_PREVIEW:-false}"
 [ "$(id -u)" = 0 ] || { echo "Run as root (sudo)." >&2; exit 1; }
 export DEBIAN_FRONTEND=noninteractive
 
@@ -72,7 +76,14 @@ systemctl start reel-backup.timer
 
 # ---- HTTPS: Caddy gets and renews the certificate for $DOMAIN by itself
 echo "==> Configuring Caddy for $DOMAIN"
-sed "s/{{DOMAIN}}/$DOMAIN/g" Caddyfile > /etc/caddy/Caddyfile.new
+if [ "$PREVIEW" = true ]; then
+  [ -s /etc/reel/preview-password ] || (umask 077 && openssl rand -hex 12 > /etc/reel/preview-password)
+  hash="$(caddy hash-password --plaintext "$(cat /etc/reel/preview-password)")"
+  sed -e "s/{{DOMAIN}}/$DOMAIN/g" -e "s|{{PASSWORD_HASH}}|$hash|" Caddyfile.preview > /etc/caddy/Caddyfile.new
+  echo "Preview: the team app asks for user \"team\" and the password in /etc/reel/preview-password."
+else
+  sed "s/{{DOMAIN}}/$DOMAIN/g" Caddyfile > /etc/caddy/Caddyfile.new
+fi
 caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile.new >/dev/null
 mv /etc/caddy/Caddyfile.new /etc/caddy/Caddyfile
 systemctl enable --quiet caddy

@@ -7,6 +7,6 @@ cargo leptos build --release
 rm -rf dist && mkdir -p dist
 cp target/release/reel-server dist/
 cp -r target/site dist/site
-cp deploy/install.sh deploy/backup.sh deploy/Caddyfile deploy/reel.service \
+cp deploy/install.sh deploy/backup.sh deploy/Caddyfile deploy/Caddyfile.preview deploy/reel.service \
    deploy/reel-backup.service deploy/reel-backup.timer deploy/reel.env.example dist/
 echo "Built dist/ ($(du -sh dist | cut -f1))."
