@@ -1,0 +1,88 @@
+name: Server check
+
+# Read-only look at the VPS: services, open ports, firewall, local health checks and recent logs.
+# Changes nothing. Uses the same VPS_HOST / VPS_SSH_KEY secrets as Deploy.
+# Run it by hand: Actions → Server check → Run workflow.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      VPS_USER: ${{ vars.VPS_USER || 'root' }}
+      VPS_PORT: ${{ vars.VPS_PORT || '22' }}
+    steps:
+      - name: Set up SSH
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          host="$(printf '%s' "$VPS_HOST" | tr -d '\r\n ')"
+          echo "HOST_IP=$host" >> "$GITHUB_ENV"
+          if [ -n "$VPS_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -T 20 -p "$VPS_PORT" "$host" > ~/.ssh/known_hosts 2>/dev/null
+          fi
+          {
+            echo "Host vps"
+            echo "  HostName $host"
+            echo "  Port $VPS_PORT"
+            echo "  User $VPS_USER"
+            echo "  IdentityFile ~/.ssh/deploy_key"
+            echo "  IdentitiesOnly yes"
+            echo "  StrictHostKeyChecking yes"
+          } > ~/.ssh/config
+
+      - name: From the internet
+        run: |
+          for port in 22 80 443; do
+            if timeout 8 bash -c "exec 3<>/dev/tcp/$HOST_IP/$port" 2>/dev/null; then
+              echo "port $port: open"
+            else
+              echo "port $port: no answer"
+            fi
+          done
+
+      - name: On the server
+        run: |
+          sudo=""; [ "$VPS_USER" = root ] || sudo="sudo -n"
+          # shellcheck disable=SC2029
+          ssh vps "$sudo bash -s" <<'EOF'
+          section() { echo; echo "===== $*"; }
+          section system
+          . /etc/os-release; echo "$PRETTY_NAME"; uptime
+          df -h / /srv/reel/data 2>/dev/null; free -h
+          section services
+          systemctl is-active reel caddy ufw 2>&1 | paste -sd' '
+          section "listening ports"
+          ss -tlnp | grep -E ':(22|80|443|3000)[[:space:]]' || echo "(none of 22/80/443/3000)"
+          section firewall
+          ufw status verbose 2>&1
+          echo "--- iptables INPUT"; iptables -S INPUT 2>&1 | head -40
+          section "caddy site"
+          grep -vE '^\s*#|^\s*$' /etc/caddy/Caddyfile 2>/dev/null | sed -E 's/\$2[aby]\$[^ ]+/<password hash>/'
+          domain="$(awk 'NF && $1 !~ /^#/ {print $1; exit}' /etc/caddy/Caddyfile 2>/dev/null)"
+          section "local checks"
+          echo -n "app  127.0.0.1:3000/healthz → "; curl -sS -m 5 http://127.0.0.1:3000/healthz; echo
+          echo -n "caddy https://$domain/healthz (via 127.0.0.1) → "
+          curl -sS -m 10 -o /dev/null -w '%{http_code}\n' --resolve "$domain:443:127.0.0.1" "https://$domain/healthz" 2>&1 | tail -1
+          section "caddy log"
+          journalctl -u caddy -n 40 --no-pager -o cat 2>&1 | cut -c1-400
+          section "app log"
+          journalctl -u reel -n 25 --no-pager -o cat 2>&1 | cut -c1-300
+          EOF
+
+      - name: Clean up
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
