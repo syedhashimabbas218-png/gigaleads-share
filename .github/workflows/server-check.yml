@@ -57,6 +57,8 @@ jobs:
       - name: On the server
         run: |
           sudo=""; [ "$VPS_USER" = root ] || sudo="sudo -n"
+          # Knock on 80/443 from here during the server's packet sample below.
+          ( for _ in 1 2 3 4 5 6; do sleep 3; for p in 80 443; do timeout 2 bash -c "exec 3<>/dev/tcp/$HOST_IP/$p" 2>/dev/null; done; done ) &
           # shellcheck disable=SC2029
           ssh vps "$sudo bash -s" <<'EOF'
           section() { echo; echo "===== $*"; }
@@ -70,6 +72,15 @@ jobs:
           section firewall
           ufw status verbose 2>&1
           echo "--- iptables INPUT"; iptables -S INPUT 2>&1 | head -40
+          echo "--- packets the firewall dropped on 80/443 (last 30 min)"
+          journalctl -k --since "-30 min" --no-pager -o cat 2>/dev/null | grep -E 'UFW BLOCK.*DPT=(80|443) ' | tail -5 || true
+          echo "--- packets arriving on 80/443 (10 s sample while GitHub knocks)"
+          if command -v tcpdump >/dev/null; then
+            timeout 12 tcpdump -ni any -c 6 'tcp[tcpflags] & tcp-syn != 0 and (dst port 80 or dst port 443)' 2>&1 | tail -8 &
+            sleep 12; wait
+          else
+            echo "(tcpdump not installed)"
+          fi
           section "caddy site"
           grep -vE '^\s*#|^\s*$' /etc/caddy/Caddyfile 2>/dev/null | sed -E 's/\$2[aby]\$[^ ]+/<password hash>/'
           domain="$(awk 'NF && $1 !~ /^#/ {print $1; exit}' /etc/caddy/Caddyfile 2>/dev/null)"
