@@ -88,6 +88,17 @@ caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile.new >/dev/null
 mv /etc/caddy/Caddyfile.new /etc/caddy/Caddyfile
 systemctl enable --quiet caddy
 systemctl reload-or-restart caddy
+# If HTTPS doesn't come up, restart Caddy: a certificate request that failed earlier (say, while a
+# firewall blocked ports 80/443) is otherwise only retried after a growing delay of hours.
+https_up() { curl -fsS -m 5 -o /dev/null --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/healthz" 2>/dev/null; }
+up=false
+for _ in $(seq 1 10); do if https_up; then up=true; break; fi; sleep 2; done
+if [ "$up" = false ]; then
+  echo "==> No certificate yet; restarting Caddy to request it now"
+  systemctl restart caddy
+  for _ in $(seq 1 20); do if https_up; then up=true; break; fi; sleep 3; done
+fi
+if [ "$up" = true ]; then echo "HTTPS is up for $DOMAIN"; else echo "WARNING: still no HTTPS certificate for $DOMAIN. Check: journalctl -u caddy -n 50" >&2; fi
 
 # ---- Firewall: SSH (whatever port this session came in on), HTTP, HTTPS
 ssh_port="${SSH_CONNECTION##* }"
