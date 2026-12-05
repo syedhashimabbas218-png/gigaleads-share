@@ -5,9 +5,10 @@ name: Deploy
 #     points at the server (skips quietly before that).
 #   - Or run it by hand: Actions → Deploy → Run workflow. Without the VPS secrets a manual run only
 #     builds the release (a quick way to check the build) and says which secrets are missing.
-#   - "Preview" (manual runs only): before DNS and Google sign-in exist, serves the app at
-#     https://<server IP as a-b-c-d>.sslip.io with the team app behind a password. Needs only
-#     VPS_HOST and VPS_SSH_KEY. A normal run later switches the server to the real address.
+#   - "Preview" (manual runs only): before Google sign-in is set up, puts the team app behind a
+#     password instead. Needs only VPS_HOST and VPS_SSH_KEY. Uses the real address if its DNS
+#     already points at the server, otherwise https://<server IP as a-b-c-d>.sslip.io (no DNS
+#     needed). A normal run later switches to Google sign-in.
 #
 # Repository secrets (Settings → Secrets and variables → Actions):
 #   VPS_HOST              the server's IP address
@@ -25,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       preview:
-        description: "Preview on the server's IP (https://<ip>.sslip.io) behind a password: no DNS or Google sign-in needed"
+        description: "Preview behind a password, no Google sign-in needed (on the real address if its DNS is set, else <ip>.sslip.io)"
         type: boolean
         default: false
   workflow_run:
@@ -112,8 +113,11 @@ jobs:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           CONFIGURED_DOMAIN: ${{ vars.DOMAIN || 'share.gigaleads.nl' }}
         run: |
-          if [ "$PREVIEW" = true ]; then
-            domain="$(printf '%s' "$VPS_HOST" | tr -d '\r\n ' | tr . -).sslip.io"
+          ip="$(printf '%s' "$VPS_HOST" | tr -d '\r\n ')"
+          resolved="$(getent ahostsv4 "$CONFIGURED_DOMAIN" | awk 'NR==1 {print $1}')"
+          if [ "$PREVIEW" = true ] && [ "$resolved" != "$ip" ]; then
+            # The real address doesn't point here yet: use a name that always does.
+            domain="$(printf '%s' "$ip" | tr . -).sslip.io"
           else
             domain="$CONFIGURED_DOMAIN"
           fi
