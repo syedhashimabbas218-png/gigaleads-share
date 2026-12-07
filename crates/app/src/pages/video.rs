@@ -6,6 +6,7 @@ use leptos_router::hooks::{use_navigate, use_params_map, use_query_map};
 
 use super::{
     comments::{CommentTarget, CommentsTab},
+    engage::{Engage, Engagement, ViewCount},
     err_text,
     overview::{poll_overview, OverviewTab, PlayerClock, TranscriptTab},
     shell::AppShell,
@@ -264,6 +265,7 @@ fn VideoView(d: VideoDetail) -> impl IntoView {
                             <span class="strong">{owner}</span>
                             <span class="sep">"·"</span>
                             <span>{when}</span>
+                            <ViewCount video_id=d.id.clone() count=d.view_count is_mine/>
                             <VisibilityChip visibility=visibility/>
                         </div>
                     </div>
@@ -299,8 +301,16 @@ fn VideoView(d: VideoDetail) -> impl IntoView {
                         status=d.status.clone()
                         captions=d.captions_url.clone()
                         captions_lang=d.captions_lang.clone()
+                        on_watch=(!is_mine).then(|| Engage::Team { video_id: d.id.clone() }.view_reporter())
                     />
                 </div>
+                {(d.playback_url.is_some()).then(|| view! {
+                    <Engagement
+                        engage=Engage::Team { video_id: d.id.clone() }
+                        duration_ms=d.duration_ms
+                        comments=Signal::derive(move || thread.get().and_then(Result::ok).map(|t| t.comments).unwrap_or_default())
+                    />
+                })}
             </section>
 
             <aside class="video-aside">

@@ -24,6 +24,8 @@ pub struct Library {
 pub struct VideoCard {
     pub id: String,
     pub comment_count: i64,
+    /// Unique viewers other than the owner.
+    pub view_count: i64,
     /// The link to copy from the card: public if the video is public, team link otherwise.
     pub link: String,
     pub title: String,
@@ -40,6 +42,7 @@ pub struct VideoCard {
 pub struct VideoDetail {
     pub now_ms: i64,
     pub comment_count: i64,
+    pub view_count: i64,
     /// Owner allows comments from people with the public link.
     pub public_comments: bool,
     pub id: String,
@@ -117,6 +120,42 @@ pub struct CommentThread {
     pub can_comment: bool,
 }
 
+/// Emoji people can react with, in the order the bar shows them.
+pub const REACTIONS: [&str; 8] = ["👍", "👏", "❤️", "😂", "🎉", "😮", "🔥", "👀"];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReactionView {
+    pub id: String,
+    pub emoji: String,
+    pub author_name: String,
+    pub is_mine: bool,
+    /// Moment in the video, if they reacted while it played.
+    pub timestamp_ms: Option<i64>,
+}
+
+/// Who watched a video (for its owner).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Viewers {
+    pub now_ms: i64,
+    /// Unique viewers, team and outside.
+    pub total: i64,
+    pub team: Vec<TeamViewer>,
+    /// People who watched through the public link without being signed in.
+    pub outside: i64,
+    /// Team members who haven't watched yet (empty for private videos).
+    pub not_yet: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TeamViewer {
+    pub name: String,
+    pub email: String,
+    /// Share of the video seen in their best sitting, 0-100.
+    pub percent: i64,
+    pub completed: bool,
+    pub last_at: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
     pub video_id: String,
@@ -165,6 +204,37 @@ pub mod server {
         Ok(user)
     }
 
+    /// The team member on a public page, if they're signed in (Google sign-in only). For
+    /// attribution only: it grants no access.
+    pub async fn signed_in_viewer() -> Option<CurrentUser> {
+        leptos_axum::extract::<axum::Extension<reel_core::auth::SignedInViewer>>().await.ok().map(|e| e.0 .0)
+    }
+
+    pub fn reaction_view(r: reel_core::models::Reaction, by: Option<reel_core::models::Reactor<'_>>) -> ReactionView {
+        ReactionView {
+            is_mine: by.is_some_and(|b| b.made(&r)),
+            id: r.id,
+            emoji: r.emoji,
+            author_name: r.author_name,
+            timestamp_ms: r.timestamp_ms,
+        }
+    }
+
+    /// How much of the video one sitting covered, from what the player reports.
+    pub fn watched(v: &Video, watched_ms: i64) -> i64 {
+        watched_ms.clamp(0, v.duration_ms.filter(|d| *d > 0).unwrap_or(24 * 3600 * 1000))
+    }
+
+    /// Counts as a view after a few seconds of watching (half of a very short video).
+    pub fn counts_as_view(v: &Video, watched_ms: i64) -> bool {
+        watched_ms >= reel_core::models::VIEW_AFTER_MS.min(v.duration_ms.unwrap_or(i64::MAX) / 2).max(1000)
+    }
+
+    /// "Watched it all": they reached the end having seen most of it (not just skipped there).
+    pub fn finished(v: &Video, watched_ms: i64, reached_end: bool) -> bool {
+        reached_end && v.duration_ms.is_none_or(|d| watched_ms + 1500 >= d * 9 / 10)
+    }
+
     pub fn not_found() -> ServerFnError {
         if let Some(res) = use_context::<leptos_axum::ResponseOptions>() {
             res.set_status(axum::http::StatusCode::NOT_FOUND);
@@ -199,6 +269,7 @@ pub mod server {
         let public = v.visibility() == reel_core::models::Visibility::Public;
         VideoCard {
             comment_count: v.comment_count,
+            view_count: v.view_count,
             link: if public { ctx.public_url(&v.share_token) } else { ctx.team_url(&v.id) },
             thumbnail_url: v.thumbnail_file.as_deref().map(|f| ctx.media_url(&v.id, f)),
             is_mine: v.owner_id == user.id,
@@ -275,6 +346,7 @@ pub mod server {
         let public = v.visibility() == reel_core::models::Visibility::Public;
         VideoDetail {
             comment_count: v.comment_count,
+            view_count: v.view_count,
             public_comments: v.public_comments,
             captions_url: None,
             captions_lang: None,
@@ -539,6 +611,181 @@ pub async fn add_public_comment(token: String, name: String, body: String, times
     Ok(server::comment_view(c, None, &v.owner_id))
 }
 
+// ---------------------------------------------------------------- views
+
+/// Called by the player while a team member watches (every few seconds, and when they pause or
+/// leave). The owner's own plays aren't counted.
+#[server(prefix = "/api/app", endpoint = "record_view")]
+pub async fn record_view(id: String, watched_ms: i64, completed: bool) -> Result<(), ServerFnError> {
+    use reel_core::models::{self, Viewer};
+    let ctx = server::ctx()?;
+    let user = server::current_user().await?;
+    let v = server::load_visible(&ctx, &user, &id).await?;
+    let watched_ms = server::watched(&v, watched_ms);
+    if v.is_owned_by(&user.id) || !server::counts_as_view(&v, watched_ms) {
+        return Ok(());
+    }
+    let finished = server::finished(&v, watched_ms, completed);
+    models::record_view(&ctx.db, &v.id, Viewer::User(&user.id), watched_ms, finished).await.map_err(server::db_err)
+}
+
+/// The same for the public page. Signed-in team members are recorded by name; anyone else by the
+/// random key their browser keeps.
+#[server(prefix = "/api/public", endpoint = "record_view")]
+pub async fn public_record_view(token: String, viewer_key: String, watched_ms: i64, completed: bool) -> Result<(), ServerFnError> {
+    use reel_core::models::{self, Viewer};
+    let ctx = server::ctx()?;
+    let v = server::public_video_by_token(&ctx, &token).await?;
+    let watched_ms = server::watched(&v, watched_ms);
+    if !server::counts_as_view(&v, watched_ms) {
+        return Ok(());
+    }
+    let finished = server::finished(&v, watched_ms, completed);
+    let member = server::signed_in_viewer().await;
+    let viewer = match &member {
+        Some(u) if v.is_owned_by(&u.id) => return Ok(()),
+        Some(u) => Viewer::User(&u.id),
+        None if models::is_valid_viewer_key(&viewer_key) => Viewer::Anonymous(&viewer_key),
+        None => return Err(ServerFnError::new("bad viewer key")),
+    };
+    models::record_view(&ctx.db, &v.id, viewer, watched_ms, finished).await.map_err(server::db_err)
+}
+
+/// Who watched: the owner sees names; everyone else only the count (on the video page).
+#[server(prefix = "/api/app", endpoint = "list_viewers")]
+pub async fn list_viewers(id: String) -> Result<Viewers, ServerFnError> {
+    use reel_core::models::{self, Visibility};
+    let ctx = server::ctx()?;
+    let user = server::current_user().await?;
+    let v = server::load_visible(&ctx, &user, &id).await?;
+    if !v.is_owned_by(&user.id) {
+        return Err(ServerFnError::new("Only the owner can see who watched"));
+    }
+    let views = models::list_views(&ctx.db, &v.id).await.map_err(server::db_err)?;
+    let total = views.len() as i64;
+    let duration = v.duration_ms.filter(|d| *d > 0);
+    let team: Vec<TeamViewer> = views
+        .into_iter()
+        .filter_map(|w| {
+            let percent = if w.completed { 100 } else { duration.map_or(0, |d| (w.watched_ms * 100 / d).clamp(0, 100)) };
+            Some(TeamViewer { name: w.name?, email: w.email?, percent, completed: w.completed, last_at: w.last_at })
+        })
+        .collect();
+    let not_yet = if v.visibility() == Visibility::Private {
+        vec![]
+    } else {
+        models::not_viewed_by(&ctx.db, &v.id, &v.owner_id).await.map_err(server::db_err)?.into_iter().map(|u| u.name).collect()
+    };
+    Ok(Viewers { now_ms: reel_core::now_millis(), outside: total - team.len() as i64, total, team, not_yet })
+}
+
+// ---------------------------------------------------------------- reactions
+
+#[cfg(feature = "ssr")]
+fn reaction_emoji(emoji: &str) -> Result<&'static str, ServerFnError> {
+    REACTIONS.iter().copied().find(|e| *e == emoji).ok_or_else(|| ServerFnError::new("Unknown reaction"))
+}
+
+#[server(prefix = "/api/app", endpoint = "list_reactions")]
+pub async fn list_reactions(id: String) -> Result<Vec<ReactionView>, ServerFnError> {
+    use reel_core::models::{self, Reactor};
+    let ctx = server::ctx()?;
+    let user = server::current_user().await?;
+    let v = server::load_visible(&ctx, &user, &id).await?;
+    let rs = models::list_reactions(&ctx.db, &v.id).await.map_err(server::db_err)?;
+    Ok(rs.into_iter().map(|r| server::reaction_view(r, Some(Reactor::User(&user.id)))).collect())
+}
+
+#[server(prefix = "/api/app", endpoint = "add_reaction")]
+pub async fn add_reaction(id: String, emoji: String, timestamp_ms: Option<i64>) -> Result<ReactionView, ServerFnError> {
+    use reel_core::models::{self, Reactor};
+    let ctx = server::ctx()?;
+    let user = server::current_user().await?;
+    let v = server::load_visible(&ctx, &user, &id).await?;
+    let emoji = reaction_emoji(&emoji)?;
+    let by = Reactor::User(&user.id);
+    let r = models::add_reaction(&ctx.db, &v.id, by, emoji, timestamp_ms).await.map_err(server::db_err)?;
+    Ok(server::reaction_view(r, Some(by)))
+}
+
+/// People can take back their own reactions; owners can remove any on their video.
+#[server(prefix = "/api/app", endpoint = "remove_reaction")]
+pub async fn remove_reaction(reaction_id: String) -> Result<(), ServerFnError> {
+    let ctx = server::ctx()?;
+    let user = server::current_user().await?;
+    let r = reel_core::models::get_reaction(&ctx.db, &reaction_id)
+        .await
+        .map_err(server::db_err)?
+        .ok_or_else(|| ServerFnError::new("Reaction not found"))?;
+    let v = server::load_visible(&ctx, &user, &r.video_id).await?;
+    if r.user_id.as_deref() != Some(user.id.as_str()) && !v.is_owned_by(&user.id) {
+        return Err(ServerFnError::new("You can only remove your own reactions"));
+    }
+    reel_core::models::delete_reaction(&ctx.db, &r.id).await.map_err(server::db_err)
+}
+
+#[server(prefix = "/api/public", endpoint = "public_reactions")]
+pub async fn public_reactions(token: String, viewer_key: String) -> Result<Vec<ReactionView>, ServerFnError> {
+    use reel_core::models::{self, Reactor};
+    let ctx = server::ctx()?;
+    let v = server::public_video_by_token(&ctx, &token).await?;
+    let member = server::signed_in_viewer().await;
+    let by = match &member {
+        Some(u) => Some(Reactor::User(&u.id)),
+        None => models::is_valid_viewer_key(&viewer_key).then_some(Reactor::Guest { key: &viewer_key, name: None }),
+    };
+    let rs = models::list_reactions(&ctx.db, &v.id).await.map_err(server::db_err)?;
+    Ok(rs.into_iter().map(|r| server::reaction_view(r, by)).collect())
+}
+
+#[server(prefix = "/api/public", endpoint = "add_public_reaction")]
+pub async fn add_public_reaction(
+    token: String,
+    viewer_key: String,
+    name: String,
+    emoji: String,
+    timestamp_ms: Option<i64>,
+) -> Result<ReactionView, ServerFnError> {
+    use reel_core::models::{self, Reactor};
+    let ctx = server::ctx()?;
+    let v = server::public_video_by_token(&ctx, &token).await?;
+    let emoji = reaction_emoji(&emoji)?;
+    let member = server::signed_in_viewer().await;
+    let name = models::clean_guest_name(&name);
+    let by = match &member {
+        Some(u) => Reactor::User(&u.id),
+        None if models::is_valid_viewer_key(&viewer_key) => {
+            // Flood protection: per video, 120 reactions from the public link per 10 minutes, 40 from one browser.
+            let since = reel_core::now_millis() - 10 * 60 * 1000;
+            let (all, mine) = models::recent_guest_reactions(&ctx.db, &v.id, &viewer_key, since).await.map_err(server::db_err)?;
+            if all >= 120 || mine >= 40 {
+                return Err(ServerFnError::new("That's a lot of reactions. Try again in a few minutes."));
+            }
+            Reactor::Guest { key: &viewer_key, name: name.as_deref() }
+        }
+        None => return Err(ServerFnError::new("bad viewer key")),
+    };
+    let r = models::add_reaction(&ctx.db, &v.id, by, emoji, timestamp_ms).await.map_err(server::db_err)?;
+    Ok(server::reaction_view(r, Some(by)))
+}
+
+#[server(prefix = "/api/public", endpoint = "remove_public_reaction")]
+pub async fn remove_public_reaction(token: String, viewer_key: String, reaction_id: String) -> Result<(), ServerFnError> {
+    use reel_core::models::{self, Reactor};
+    let ctx = server::ctx()?;
+    let v = server::public_video_by_token(&ctx, &token).await?;
+    let r = models::get_reaction(&ctx.db, &reaction_id).await.map_err(server::db_err)?;
+    let member = server::signed_in_viewer().await;
+    let by = match &member {
+        Some(u) => Reactor::User(&u.id),
+        None => Reactor::Guest { key: &viewer_key, name: None },
+    };
+    match r {
+        Some(r) if r.video_id == v.id && by.made(&r) => models::delete_reaction(&ctx.db, &r.id).await.map_err(server::db_err),
+        _ => Err(ServerFnError::new("You can only remove your own reactions")),
+    }
+}
+
 // ---------------------------------------------------------------- search
 
 /// Transcript search across the videos the user can see.
@@ -551,4 +798,31 @@ pub async fn search_videos(q: String) -> Result<Vec<SearchHit>, ServerFnError> {
         .into_iter()
         .map(|(video_id, seg)| SearchHit { snippet: reel_core::ai::snippet(&seg.text, &q), video_id, start_ms: seg.start_ms })
         .collect())
+}
+
+#[cfg(all(test, feature = "ssr"))]
+mod tests {
+    use super::server::{counts_as_view, finished, watched};
+
+    fn video(duration_ms: Option<i64>) -> reel_core::models::Video {
+        serde_json::from_value(serde_json::json!({
+            "id": "abcdefABCDEF", "owner_id": "o", "title": "t", "status": "ready", "visibility": "team",
+            "share_token": "x", "source_mime": null, "chunk_count": 0, "duration_ms": duration_ms, "width": null,
+            "height": null, "playback_file": null, "playback_mime": null, "thumbnail_file": null, "size_bytes": null,
+            "error": null, "created_at": 0, "updated_at": 0, "completed_at": null, "public_comments": false,
+            "owner_name": "o", "owner_email": "o@x", "comment_count": 0, "view_count": 0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn what_counts_as_a_view() {
+        let long = video(Some(120_000));
+        assert!(!counts_as_view(&long, 2000) && counts_as_view(&long, 3000));
+        let short = video(Some(2500));
+        assert!(!counts_as_view(&short, 1000) && counts_as_view(&short, 2000), "half of a very short video is enough");
+        assert_eq!(watched(&short, 9_999_999), 2500, "can't watch more than the whole video");
+        assert!(finished(&long, 110_000, true) && !finished(&long, 110_000, false));
+        assert!(!finished(&long, 5000, true), "skipping to the end isn't watching it all");
+    }
 }

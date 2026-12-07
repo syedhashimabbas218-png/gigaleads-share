@@ -26,6 +26,11 @@ pub struct CurrentUser {
     pub name: String,
 }
 
+/// A team member who is signed in while on a public share page (Google sign-in on a single host).
+/// Only used to say who watched or reacted; it grants no access.
+#[derive(Clone, Debug)]
+pub struct SignedInViewer(pub CurrentUser);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Identity {
     pub email: String,

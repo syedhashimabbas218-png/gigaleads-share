@@ -8,6 +8,7 @@ use leptos_router::hooks::use_params_map;
 
 use super::{
     comments::{CommentTarget, CommentsTab},
+    engage::{Engage, Engagement},
     overview::{poll_overview, OverviewTab, PlayerClock, TranscriptTab},
     Player,
 };
@@ -119,8 +120,16 @@ fn PublicView(v: SharedVideo) -> impl IntoView {
                 status=v.status.clone()
                 captions=v.captions_url.clone()
                 captions_lang=v.captions_lang.clone()
+                on_watch=Some(Engage::Public { token: token.get_value() }.view_reporter())
             />
         </div>
+        {(v.playback_url.is_some()).then(|| view! {
+            <Engagement
+                engage=Engage::Public { token: token.get_value() }
+                duration_ms=v.duration_ms
+                comments=Signal::derive(move || thread.get().and_then(Result::ok).map(|t| t.comments).unwrap_or_default())
+            />
+        })}
         </div>
         <aside class="video-aside public-aside">
             <div class="tabs" role="tablist">

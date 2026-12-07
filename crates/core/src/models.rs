@@ -78,6 +78,8 @@ pub struct Video {
     pub owner_name: String,
     pub owner_email: String,
     pub comment_count: i64,
+    /// Unique viewers other than the owner.
+    pub view_count: i64,
 }
 
 impl Video {
@@ -99,7 +101,8 @@ impl Video {
 const VIDEO_SELECT: &str = "SELECT v.id, v.owner_id, v.title, v.status, v.visibility, v.share_token, v.source_mime, \
     v.chunk_count, v.duration_ms, v.width, v.height, v.playback_file, v.playback_mime, v.thumbnail_file, \
     v.size_bytes, v.error, v.created_at, v.updated_at, v.completed_at, v.public_comments, u.name AS owner_name, \
-    u.email AS owner_email, (SELECT COUNT(*) FROM comments c WHERE c.video_id = v.id) AS comment_count \
+    u.email AS owner_email, (SELECT COUNT(*) FROM comments c WHERE c.video_id = v.id) AS comment_count, \
+    (SELECT COUNT(*) FROM views w WHERE w.video_id = v.id AND w.user_id IS NOT v.owner_id) AS view_count \
     FROM videos v JOIN users u ON u.id = v.owner_id";
 
 pub async fn upsert_user(db: &SqlitePool, email: &str, name: Option<&str>) -> sqlx::Result<User> {
@@ -402,6 +405,188 @@ pub async fn recent_guest_comments(db: &SqlitePool, video_id: &str, since_ms: i6
         .await
 }
 
+// ---------------------------------------------------------------- views
+
+/// Someone has "viewed" a video once they've watched this much of it (or all of a shorter one).
+pub const VIEW_AFTER_MS: i64 = 3000;
+
+/// Who is watching: a signed-in team member, or a browser on the public link (its random key).
+#[derive(Clone, Copy, Debug)]
+pub enum Viewer<'a> {
+    User(&'a str),
+    Anonymous(&'a str),
+}
+
+impl Viewer<'_> {
+    fn key(&self) -> String {
+        match self {
+            Viewer::User(u) => format!("u:{u}"),
+            Viewer::Anonymous(k) => format!("a:{k}"),
+        }
+    }
+    fn user_id(&self) -> Option<&str> {
+        match self {
+            Viewer::User(u) => Some(u),
+            Viewer::Anonymous(_) => None,
+        }
+    }
+}
+
+/// The random key a browser sends on the public page: 16-40 letters and digits.
+pub fn is_valid_viewer_key(key: &str) -> bool {
+    (16..=40).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Records a view, or updates it while they keep watching. `watched_ms` is how much of the video
+/// this sitting has covered so far; the row keeps the best sitting.
+pub async fn record_view(db: &SqlitePool, video_id: &str, viewer: Viewer<'_>, watched_ms: i64, completed: bool) -> sqlx::Result<()> {
+    let now = now_millis();
+    sqlx::query(
+        "INSERT INTO views (video_id, viewer_key, user_id, watched_ms, completed, first_at, last_at) VALUES (?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (video_id, viewer_key) DO UPDATE SET watched_ms = MAX(watched_ms, excluded.watched_ms), \
+         completed = MAX(completed, excluded.completed), last_at = excluded.last_at",
+    )
+    .bind(video_id)
+    .bind(viewer.key())
+    .bind(viewer.user_id())
+    .bind(watched_ms.clamp(0, 24 * 3600 * 1000))
+    .bind(completed)
+    .bind(now)
+    .bind(now)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+#[derive(Clone, Debug, FromRow, Serialize, Deserialize)]
+pub struct ViewRow {
+    pub user_id: Option<String>,
+    pub name: Option<String>,
+    pub email: Option<String>,
+    pub watched_ms: i64,
+    pub completed: bool,
+    pub first_at: i64,
+    pub last_at: i64,
+}
+
+/// Everyone who watched, most recent first (the owner's own plays aren't recorded).
+pub async fn list_views(db: &SqlitePool, video_id: &str) -> sqlx::Result<Vec<ViewRow>> {
+    sqlx::query_as::<_, ViewRow>(
+        "SELECT w.user_id, u.name, u.email, w.watched_ms, w.completed, w.first_at, w.last_at FROM views w \
+         LEFT JOIN users u ON u.id = w.user_id JOIN videos v ON v.id = w.video_id \
+         WHERE w.video_id = ? AND w.user_id IS NOT v.owner_id ORDER BY w.last_at DESC",
+    )
+    .bind(video_id)
+    .fetch_all(db)
+    .await
+}
+
+/// Team members (anyone who has signed in) other than the owner who haven't watched yet.
+pub async fn not_viewed_by(db: &SqlitePool, video_id: &str, owner_id: &str) -> sqlx::Result<Vec<User>> {
+    sqlx::query_as::<_, User>(
+        "SELECT id, email, name, created_at FROM users WHERE id != ? \
+         AND id NOT IN (SELECT user_id FROM views WHERE video_id = ? AND user_id IS NOT NULL) ORDER BY name COLLATE NOCASE",
+    )
+    .bind(owner_id)
+    .bind(video_id)
+    .fetch_all(db)
+    .await
+}
+
+// ---------------------------------------------------------------- reactions
+
+#[derive(Clone, Debug, FromRow, Serialize, Deserialize)]
+pub struct Reaction {
+    pub id: String,
+    pub video_id: String,
+    pub user_id: Option<String>,
+    pub viewer_key: Option<String>,
+    pub author_name: String,
+    pub emoji: String,
+    pub timestamp_ms: Option<i64>,
+    pub created_at: i64,
+}
+
+const REACTION_SELECT: &str = "SELECT r.id, r.video_id, r.user_id, r.viewer_key, \
+    COALESCE(u.name, r.guest_name, 'Guest') AS author_name, r.emoji, r.timestamp_ms, r.created_at \
+    FROM reactions r LEFT JOIN users u ON u.id = r.user_id";
+
+/// Who reacted: a team member, or a browser on the public link (with the name it commented under, if any).
+#[derive(Clone, Copy, Debug)]
+pub enum Reactor<'a> {
+    User(&'a str),
+    Guest { key: &'a str, name: Option<&'a str> },
+}
+
+impl Reactor<'_> {
+    /// Whether this reaction was made by them.
+    pub fn made(&self, r: &Reaction) -> bool {
+        match self {
+            Reactor::User(u) => r.user_id.as_deref() == Some(*u),
+            Reactor::Guest { key, .. } => r.viewer_key.as_deref() == Some(*key),
+        }
+    }
+}
+
+pub async fn list_reactions(db: &SqlitePool, video_id: &str) -> sqlx::Result<Vec<Reaction>> {
+    sqlx::query_as::<_, Reaction>(&format!("{REACTION_SELECT} WHERE r.video_id = ? ORDER BY r.created_at, r.id"))
+        .bind(video_id)
+        .fetch_all(db)
+        .await
+}
+
+pub async fn get_reaction(db: &SqlitePool, id: &str) -> sqlx::Result<Option<Reaction>> {
+    sqlx::query_as::<_, Reaction>(&format!("{REACTION_SELECT} WHERE r.id = ?")).bind(id).fetch_optional(db).await
+}
+
+/// `emoji` must already be checked against the allowed set.
+pub async fn add_reaction(
+    db: &SqlitePool,
+    video_id: &str,
+    by: Reactor<'_>,
+    emoji: &str,
+    timestamp_ms: Option<i64>,
+) -> sqlx::Result<Reaction> {
+    let id = ids::new_id();
+    let (user_id, viewer_key, guest_name) = match by {
+        Reactor::User(u) => (Some(u), None, None),
+        Reactor::Guest { key, name } => (None, Some(key), name),
+    };
+    sqlx::query(
+        "INSERT INTO reactions (id, video_id, user_id, viewer_key, guest_name, emoji, timestamp_ms, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(video_id)
+    .bind(user_id)
+    .bind(viewer_key)
+    .bind(guest_name)
+    .bind(emoji)
+    .bind(timestamp_ms.filter(|t| *t >= 0))
+    .bind(now_millis())
+    .execute(db)
+    .await?;
+    get_reaction(db, &id).await?.ok_or(sqlx::Error::RowNotFound)
+}
+
+pub async fn delete_reaction(db: &SqlitePool, id: &str) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM reactions WHERE id = ?").bind(id).execute(db).await.map(|_| ())
+}
+
+/// Reactions from the public link on a video since `since_ms`, all guests together and from
+/// one browser (flood protection).
+pub async fn recent_guest_reactions(db: &SqlitePool, video_id: &str, key: &str, since_ms: i64) -> sqlx::Result<(i64, i64)> {
+    sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(viewer_key = ?), 0) FROM reactions \
+         WHERE video_id = ? AND viewer_key IS NOT NULL AND created_at > ?",
+    )
+    .bind(key)
+    .bind(video_id)
+    .bind(since_ms)
+    .fetch_one(db)
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,6 +615,50 @@ mod tests {
         assert_eq!(recent_guest_comments(&db, &v.id, 0).await.unwrap(), 1);
         delete_video(&db, &v.id).await.unwrap();
         assert!(get_comment(&db, &a.id).await.unwrap().is_none(), "comments go with the video");
+    }
+
+    #[tokio::test]
+    async fn views_count_unique_viewers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::connect(&dir.path().join("t.sqlite")).await.unwrap();
+        let owner = upsert_user(&db, "owner@acme.com", None).await.unwrap();
+        let sam = upsert_user(&db, "sam@acme.com", None).await.unwrap();
+        let kim = upsert_user(&db, "kim@acme.com", None).await.unwrap();
+        let v = create_video(&db, &owner.id, "Demo", None).await.unwrap();
+        record_view(&db, &v.id, Viewer::User(&sam.id), 4000, false).await.unwrap();
+        record_view(&db, &v.id, Viewer::User(&sam.id), 2000, false).await.unwrap();
+        record_view(&db, &v.id, Viewer::User(&sam.id), 3000, true).await.unwrap();
+        record_view(&db, &v.id, Viewer::Anonymous("abcdefghijklmnop"), 5000, false).await.unwrap();
+        // Stray owner rows (say, from before a rule change) never count.
+        record_view(&db, &v.id, Viewer::User(&owner.id), 5000, false).await.unwrap();
+        assert_eq!(get_video(&db, &v.id).await.unwrap().unwrap().view_count, 2);
+        let views = list_views(&db, &v.id).await.unwrap();
+        assert_eq!(views.len(), 2);
+        let s = views.iter().find(|w| w.user_id.as_deref() == Some(sam.id.as_str())).unwrap();
+        assert_eq!((s.watched_ms, s.completed, s.name.as_deref()), (4000, true, Some("Sam")), "keeps the best sitting");
+        let not_yet: Vec<String> = not_viewed_by(&db, &v.id, &owner.id).await.unwrap().into_iter().map(|u| u.id).collect();
+        assert_eq!(not_yet, vec![kim.id]);
+        assert!(is_valid_viewer_key("abcdefghijklmnop") && !is_valid_viewer_key("short") && !is_valid_viewer_key("abcdefghijklmnop:"));
+    }
+
+    #[tokio::test]
+    async fn reactions_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::connect(&dir.path().join("t.sqlite")).await.unwrap();
+        let owner = upsert_user(&db, "owner@acme.com", None).await.unwrap();
+        let v = create_video(&db, &owner.id, "Demo", None).await.unwrap();
+        let mine = add_reaction(&db, &v.id, Reactor::User(&owner.id), "🎉", Some(1500)).await.unwrap();
+        let guest = Reactor::Guest { key: "abcdefghijklmnop", name: None };
+        let g = add_reaction(&db, &v.id, guest, "👍", Some(-5)).await.unwrap();
+        assert_eq!((mine.author_name.as_str(), mine.timestamp_ms), ("Owner", Some(1500)));
+        assert_eq!((g.author_name.as_str(), g.timestamp_ms), ("Guest", None));
+        assert!(guest.made(&g) && !guest.made(&mine) && Reactor::User(&owner.id).made(&mine));
+        assert_eq!(recent_guest_reactions(&db, &v.id, "abcdefghijklmnop", 0).await.unwrap(), (1, 1));
+        assert_eq!(recent_guest_reactions(&db, &v.id, "someoneelse12345", 0).await.unwrap(), (1, 0));
+        delete_reaction(&db, &g.id).await.unwrap();
+        assert_eq!(list_reactions(&db, &v.id).await.unwrap().len(), 1);
+        delete_video(&db, &v.id).await.unwrap();
+        assert!(get_reaction(&db, &mine.id).await.unwrap().is_none(), "reactions go with the video");
     }
 
     #[test]
@@ -463,6 +692,7 @@ mod tests {
             owner_name: "o".into(),
             owner_email: "o@x".into(),
             comment_count: 0,
+            view_count: 0,
         }
     }
 

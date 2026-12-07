@@ -148,6 +148,20 @@ pub async fn guard(State(state): State<AppState>, mut req: Request, next: Next) 
         req.extensions_mut().insert(CurrentUser { id: user.id, email: user.email, name: user.name });
     }
 
+    // On the public page's API, note who's watching if they're a signed-in team member, so their
+    // views and reactions show under their name. Same-site requests only.
+    if site == Site::Watch && path.starts_with("/api/public/") && state.ctx.auth.is_google() {
+        let origin = req.headers().get(header::ORIGIN).and_then(|o| o.to_str().ok());
+        if origin.is_none_or(|o| o == config.watch_origin) {
+            if let Some(token) = cookie(&req, reel_core::sessions::COOKIE) {
+                if let Ok(Some(u)) = reel_core::sessions::user_for(&state.ctx.db, &token).await {
+                    let viewer = CurrentUser { id: u.id, email: u.email, name: u.name };
+                    req.extensions_mut().insert(reel_core::auth::SignedInViewer(viewer));
+                }
+            }
+        }
+    }
+
     req.extensions_mut().insert(site);
     let mut res = next.run(req).await;
     let h = res.headers_mut();

@@ -93,7 +93,24 @@ Team members comment on any video they can see. A comment can be pinned to the c
 and clicking that time jumps the player there. Authors can delete their own comments, and owners can delete
 any comment on their video. In the Share dialog, owners can let people with the public link comment. Guests
 enter a name, are marked "guest", and are limited to 30 comments per video per 10 minutes. Library cards
-show comment counts.
+show comment counts, and comments with a time get a marker on the timeline under the player.
+
+### Views, viewers and reactions
+- **Views** count unique viewers. Someone counts once they've watched about 3 seconds, or all of a very
+  short video. The owner's own plays don't count. The player reports progress every few seconds, and
+  on pause, at the end and when the tab is hidden. The video header shows "12 views" to everyone in the
+  team, and library cards show the count too.
+- **Who watched**: the owner can click the count to see each team member who watched, how much of the
+  video they saw and when. It also shows how many people watched through the public link without being
+  signed in, and which teammates haven't watched yet. Team members who open the public link while signed
+  in are counted under their own name. Outsiders don't see view counts.
+- **Reactions**: 👍 👏 ❤️ 😂 🎉 😮 🔥 👀 under the player, pinned to the moment you click. Hover a button
+  to see who reacted; "Undo" takes your last reaction back. Reactions show as markers on the timeline
+  alongside timestamped comments, and clicking a marker jumps there. People with the public link can
+  react too, limited per video to 120 reactions per 10 minutes, and 40 from one browser.
+
+Each public-link browser keeps a random key in local storage (`reel:viewer`) so it counts once. Tables:
+`views` and `reactions` (`migrations/0005_views_reactions.sql`).
 
 ### Transcript search and downloads
 Library search also looks inside transcripts. A match shows the line, and clicking it opens the video at that
@@ -154,8 +171,11 @@ following:
 - The link exists right after stop and the video plays at the right length.
 - The library shows the video with a thumbnail.
 - Public sharing works, and outsiders can't reach the library.
+- Comments, reactions (with undo) and their timeline markers work. Watching counts as a view, but not for
+  the owner. The owner sees who watched, and the library card shows views and comments.
 - With `LOGIN=google`: signed-out visitors land on the login page, non-company accounts are refused,
-  the API needs a session, cross-site writes are blocked, and sign-out ends the session.
+  the API needs a session, cross-site writes are blocked, and sign-out ends the session. A second
+  teammate watches and reacts on the team page and on the public link, and is listed once, by name.
 - Crash recovery finishes an interrupted upload.
 - No JavaScript or hydration errors are logged.
 
@@ -258,6 +278,7 @@ Also done:
 - The AI overview: transcript, captions, summary, chapters, action items and a suggested title.
 - Deepgram or Workers AI transcription.
 - Comments, including optional guest comments on public links.
+- View counts, who watched (for the owner), and emoji reactions with a timeline of reactions and comments.
 - Transcript search and downloads.
 
 The AI features were tested against strict mock APIs, and the Live AI check workflow confirmed the real
@@ -265,7 +286,6 @@ Deepgram and Anthropic keys work.
 
 Next:
 - Removing filler words automatically (Whisper already returns word timings).
-- View counts.
 - Trimming.
 - Emails to the owner when an outside viewer watches or comments (Workspace SMTP relay).
 

@@ -13,6 +13,11 @@ const APP = process.env.APP_ORIGIN || 'http://app.localhost:3000';
 const SHOTS = process.env.SHOTS_DIR || path.join(process.cwd(), 'e2e-screenshots');
 fs.mkdirSync(SHOTS, { recursive: true });
 
+const GOOGLE = process.env.LOGIN === 'google';
+const MOCK = 'http://127.0.0.1:4010';
+// Mock Google: who signs in next.
+const nextUser = (u) => fetch(`${MOCK}/__google/next`, { method: 'POST', body: JSON.stringify(u) });
+
 const results = [];
 // A raw POST straight to the local server (Node can't resolve *.localhost names); returns the status.
 function rawPost(url, headers = {}) {
@@ -43,6 +48,21 @@ function watchErrors(page, bucket) {
 
 async function ready(page) {
   await page.waitForFunction(() => document.documentElement.dataset.recorder === 'ready', null, { timeout: 20000 });
+}
+
+// Plays the page's video for `ms` (muted), then pauses: enough to count as a view.
+async function watchFor(page, ms) {
+  await page.waitForLoadState('networkidle');
+  await page.evaluate(() => { const v = document.querySelector('video.player'); v.muted = true; v.currentTime = 0; return v.play(); });
+  await page.waitForTimeout(ms);
+  await page.evaluate(() => document.querySelector('video.player').pause());
+  await page.waitForLoadState('networkidle');
+}
+
+const reactButton = (page, emoji) => page.getByRole('button', { name: `React with ${emoji}` });
+async function reactionCounts(page) {
+  return page.locator('.rx-btn').evaluateAll((els) =>
+    Object.fromEntries(els.filter((e) => e.querySelector('.rx-count')).map((e) => [e.querySelector('.rx-emoji').textContent, Number(e.querySelector('.rx-count').textContent)])));
 }
 
 async function videoInfo(page) {
@@ -77,9 +97,7 @@ async function videoInfo(page) {
   // ---------- 0. Sign in (Google mode) ----------
   const page = await ctx.newPage();
   watchErrors(page, errors);
-  if (process.env.LOGIN === 'google') {
-    const MOCK = 'http://127.0.0.1:4010';
-    const nextUser = (u) => fetch(`${MOCK}/__google/next`, { method: 'POST', body: JSON.stringify(u) });
+  if (GOOGLE) {
     const api401 = await rawPost(`${APP}/api/app/list_videos`);
     check('API refuses requests without a session', api401 === 401, `status ${api401}`);
 
@@ -237,6 +255,32 @@ async function videoInfo(page) {
   check('delete comment; tab shows the count', (await page.locator('.comment').count()) === 1 && /1/.test(tabLabel), tabLabel.replace(/\s+/g, ' '));
   await page.screenshot({ path: path.join(SHOTS, '04d-comments.png') });
 
+  // ---------- Reactions and the timeline (team) ----------
+  await page.evaluate(() => { const v = document.querySelector('video.player'); v.pause(); v.currentTime = 4.6; });
+  await page.waitForTimeout(400);
+  await reactButton(page, '🎉').click();
+  await page.locator('.rx-undo', { hasText: '🎉' }).waitFor({ timeout: 5000 });
+  const partyClass = await reactButton(page, '🎉').getAttribute('class');
+  check('react with an emoji at the current moment', /mine/.test(partyClass) && (await reactionCounts(page))['🎉'] === 1 &&
+    /at 0:04/.test(await page.locator('.rx-undo').innerText()), JSON.stringify(await reactionCounts(page)));
+  await reactButton(page, '👍').click();
+  await page.locator('.rx-undo', { hasText: '👍' }).waitFor({ timeout: 5000 });
+  await page.locator('.rx-undo').getByRole('button', { name: 'Undo' }).click();
+  await page.waitForFunction(() => !document.querySelector('[aria-label="React with 👍"] .rx-count'), null, { timeout: 5000 });
+  check('undo a reaction', JSON.stringify(await reactionCounts(page)) === '{"🎉":1}', JSON.stringify(await reactionCounts(page)));
+  const marks = await page.locator('.tl-mark').evaluateAll((els) => els.map((e) => e.getAttribute('aria-label')));
+  check('timeline marks the comment and the reaction', marks.length === 2 && marks.includes('Comment at 0:03') && marks.includes('Reaction at 0:04'), marks.join(', '));
+  await page.locator('.tl-mark', { has: page.locator('.tl-emoji') }).hover();
+  await page.waitForTimeout(200);
+  await page.screenshot({ path: path.join(SHOTS, '04e-reactions.png') });
+  await page.locator('.tl-mark.is-comment').click();
+  await page.waitForTimeout(400);
+  const tMark = await page.evaluate(() => document.querySelector('video.player').currentTime);
+  check('clicking a timeline mark jumps there', tMark >= 3.0 && tMark < 4.5, `t=${tMark.toFixed(2)}`);
+  await page.evaluate(() => document.querySelector('video.player').pause());
+  const ownViews = await page.locator('.views-btn').innerText();
+  check("the owner's own plays don't count as views", /No views yet/.test(ownViews), ownViews);
+
   // ---------- 3. Library ----------
   await page.goto(APP + '/');
   const card = page.locator('.vcard', { hasText: currentTitle }).first();
@@ -281,6 +325,15 @@ async function videoInfo(page) {
   await guestComment.waitFor({ timeout: 5000 });
   check('guest can comment on the public link', /guest/.test(await guestComment.innerText()) && (await pub.locator('.comment').count()) === 2);
   await pub.screenshot({ path: path.join(SHOTS, '07b-public-comments.png') });
+  // Watching for a few seconds counts as a view; outsiders can react too.
+  await watchFor(pub, 4500);
+  await reactButton(pub, '❤️').click();
+  await pub.locator('.rx-undo', { hasText: '❤️' }).waitFor({ timeout: 5000 });
+  const pubCounts = await reactionCounts(pub);
+  check('people with the link can react, and see reactions', pubCounts['🎉'] === 1 && pubCounts['❤️'] === 1 &&
+    /mine/.test(await reactButton(pub, '❤️').getAttribute('class')) && !/mine/.test(await reactButton(pub, '🎉').getAttribute('class')), JSON.stringify(pubCounts));
+  const pubViewChip = await pub.locator('.views, .views-btn').count();
+  check('outsiders don\'t see view counts', pubViewChip === 0);
   const leak = await pub.goto(publicUrl.replace(/\/s\/.*/, '/'));
   const leakBlocked = leak.status() === 404 || leak.status() === 401 || /\/auth\/login/.test(pub.url());
   check('outsiders cannot reach the library', leakBlocked, `status ${leak.status()} at ${pub.url()}`);
@@ -288,14 +341,57 @@ async function videoInfo(page) {
   await pub.waitForTimeout(500);
   await pub.screenshot({ path: path.join(SHOTS, '07-public-page.png') });
 
+  if (GOOGLE) {
+    // A teammate watches on the team page, then on the public link while signed in: one viewer, by name.
+    const mate = await browser.newContext({ viewport: { width: 1280, height: 860 }, deviceScaleFactor: scale });
+    const mp = await mate.newPage();
+    watchErrors(mp, errors);
+    await nextUser({ email: 'sam.lee@gigaleads.test', hd: 'gigaleads.test', name: 'Sam Lee' });
+    await mp.goto(link);
+    await mp.getByRole('link', { name: 'Continue with Google' }).click();
+    await mp.waitForURL(link);
+    await watchFor(mp, 4500);
+    await reactButton(mp, '👏').click();
+    await mp.locator('.rx-undo', { hasText: '👏' }).waitFor({ timeout: 5000 });
+    const mateViews = await mp.locator('.vh-meta').innerText();
+    check('teammates see the view count, not who watched', (await mp.locator('.views-btn').count()) === 0, mateViews.replace(/\s+/g, ' '));
+    await mp.goto(publicUrl);
+    await watchFor(mp, 3500);
+    await reactButton(mp, '🔥').click();
+    await mp.locator('.rx-undo', { hasText: '🔥' }).waitFor({ timeout: 5000 });
+    check('signed-in teammates react under their own name on the public link',
+      /mine/.test(await reactButton(mp, '👏').getAttribute('class')) && /mine/.test(await reactButton(mp, '🔥').getAttribute('class')));
+    await mate.close();
+    await nextUser({ email: 'alex.morgan@gigaleads.test', hd: 'gigaleads.test', name: 'Alex Morgan' });
+  }
+
+  // Owner sees who watched.
+  const expectViews = GOOGLE ? 2 : 1;
+  await page.goto(link);
+  await page.waitForLoadState('networkidle');
+  const viewsBtn = page.locator('.views-btn');
+  check('owner sees the view count', (await viewsBtn.innerText()).trim() === `${expectViews} view${expectViews > 1 ? 's' : ''}`, await viewsBtn.innerText());
+  await viewsBtn.click();
+  await page.locator('.viewers-summary').waitFor({ timeout: 5000 });
+  const viewersText = await page.locator('.viewers').innerText();
+  const teamRows = await page.locator('.viewer').allInnerTexts();
+  check('owner sees who watched', /1 outside the team/.test(viewersText) &&
+    (GOOGLE ? teamRows.length === 1 && /Sam Lee/.test(teamRows[0]) && /Watched (\d+%|it all)/.test(teamRows[0]) : teamRows.length === 0),
+    viewersText.replace(/\s+/g, ' '));
+  await page.waitForTimeout(400); // let the dialog finish fading in
+  await page.screenshot({ path: path.join(SHOTS, '04f-viewers.png') });
+  await page.getByRole('button', { name: 'Close' }).click();
+
   // Owner sees the guest comment; library shows the count.
   await page.goto(link);
   await page.getByRole('tab', { name: /Comments/ }).click();
   await page.locator('.comment', { hasText: 'Works on my iPhone now' }).waitFor({ timeout: 5000 });
   check('owner sees the guest comment', true);
   await page.goto(APP + '/');
-  const countBadge = await page.locator('.vcard', { hasText: currentTitle }).first().locator('.vcomments').innerText();
-  check('library card shows comment count', countBadge.trim() === '2', countBadge);
+  const stats = page.locator('.vcard', { hasText: currentTitle }).first();
+  const countBadge = await stats.locator('.vstat[title="Comments"]').innerText();
+  const viewBadge = await stats.locator('.vstat[title="Views"]').innerText();
+  check('library card shows comment and view counts', countBadge.trim() === '2' && viewBadge.trim() === String(expectViews), `comments ${countBadge}, views ${viewBadge}`);
 
   if (process.env.EXPECT_AI) {
     // Transcript search finds words that are only spoken, not in the title. Wait for the app to
@@ -339,7 +435,7 @@ async function videoInfo(page) {
   const recInfo = await videoInfo(again);
   check('recovered video plays', recInfo.duration > 2, JSON.stringify(recInfo));
 
-  if (process.env.LOGIN === 'google') {
+  if (GOOGLE) {
     await again.goto(`${APP}/`);
     await again.getByRole('link', { name: 'Sign out' }).click();
     await again.waitForURL(/\/auth\/login/);

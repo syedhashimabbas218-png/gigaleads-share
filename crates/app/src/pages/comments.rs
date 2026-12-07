@@ -4,6 +4,7 @@
 use leptos::{prelude::*, task::spawn_local};
 
 use super::{
+    engage::GUEST_NAME_KEY,
     err_text,
     overview::{seek, PlayerClock},
 };
@@ -26,8 +27,6 @@ fn stamp(ms: i64) -> String {
     let t = ms / 1000;
     format!("{}:{:02}", t / 60, t % 60)
 }
-
-const GUEST_NAME_KEY: &str = "reel:guest-name";
 
 #[component]
 pub fn CommentsTab(thread: ThreadResource, target: CommentTarget, count: RwSignal<i64>) -> impl IntoView {

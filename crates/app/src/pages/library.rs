@@ -177,9 +177,14 @@ fn Card(v: VideoCard, now_ms: i64, hit: Option<SearchHit>) -> impl IntoView {
                     <span class="sep">"·"</span>
                     <span>{format::relative(v.created_at, now_ms)}</span>
                     {vis_icon.map(|(icon, title)| view! { <span class="vvis" title=title><Icon name=icon size=13/></span> })}
-                    {(v.comment_count > 0).then(|| view! {
-                        <span class="vcomments" title="Comments"><Icon name="message" size=13/>{v.comment_count}</span>
-                    })}
+                    <span class="vstats">
+                        {(v.view_count > 0).then(|| view! {
+                            <span class="vstat" title="Views"><Icon name="eye" size=13/>{v.view_count}</span>
+                        })}
+                        {(v.comment_count > 0).then(|| view! {
+                            <span class="vstat" title="Comments"><Icon name="message" size=13/>{v.comment_count}</span>
+                        })}
+                    </span>
                 </div>
                 {hit.map(|h| {
                     let secs = h.start_ms / 1000;
