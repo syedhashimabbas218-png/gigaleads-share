@@ -64,15 +64,30 @@ fn login_html(next: &str, error: Option<&str>, domains: &[String]) -> Html<Strin
     };
     let error = error.map(|e| format!(r#"<div class="login-error">{}</div>"#, escape(e))).unwrap_or_default();
     Html(format!(
-        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+        r##"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex"><title>Sign in · Gigaleads Share</title>
 <link rel="stylesheet" href="/pkg/reel.css"><link rel="icon" type="image/svg+xml" href="/assets/favicon.svg"></head>
-<body><main class="login-page"><div class="login-card">
+<body><main class="login-page">
+<section class="login-left">
 <span class="logo"><span class="logo-mark"><span class="logo-dot"></span></span><span class="logo-word">Gigaleads<span class="logo-sub"> Share</span></span></span>
-<h1>Sign in</h1><p class="login-sub">{domain_hint}</p>{error}
-<a class="btn primary lg block" href="/auth/google?next={next}">Continue with Google</a>
-<p class="login-foot">Record your screen, share the link, get feedback.</p>
-</div></main></body></html>"#,
+<div class="login-body">
+<h1>Sign in to record and share</h1>
+<p class="login-sub">{domain_hint} Videos shared with “Anyone with the link” open without signing in.</p>{error}
+<a class="btn lg block g-btn" href="/auth/google?next={next}"><svg class="g-mark" viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.6 0 6.6 5.4 2.6 13.3l7.9 6.1C12.4 13.6 17.7 9.5 24 9.5z"/><path fill="#4285F4" d="M46.1 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.4c-.5 2.9-2.2 5.3-4.6 6.9l7.4 5.7c4.3-4 6.9-9.9 6.9-17.1z"/><path fill="#FBBC05" d="M10.5 28.6c-.5-1.4-.8-3-.8-4.6s.3-3.2.8-4.6l-7.9-6.1C1 16.6 0 20.2 0 24s1 7.4 2.6 10.7l7.9-6.1z"/><path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.4-5.7c-2.1 1.4-4.8 2.3-8.5 2.3-6.3 0-11.6-4.1-13.5-9.8l-7.9 6.1C6.6 42.6 14.6 48 24 48z"/></svg>Continue with Google</a>
+<p class="login-foot">Other Google accounts are turned away. Ask an admin if you can't get in.</p>
+</div>
+<p class="login-note">Internal tool for the Gigaleads team</p>
+</section>
+<section class="login-right" aria-hidden="true">
+<h2>Say it once.<br><em>Send the link.</em></h2>
+<p>Record your screen and camera, share in one click, and see who watched.</p>
+<div class="login-cards">
+<div><span>👀</span>See who watched, and how much</div>
+<div><span>👏</span>Reactions and comments pinned to the moment</div>
+<div><span>✂️</span>Trim it before you send it</div>
+</div>
+</section>
+</main></body></html>"##,
         next = encode_component(next),
     ))
 }

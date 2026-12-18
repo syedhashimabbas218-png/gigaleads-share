@@ -17,7 +17,7 @@ use leptos_router::{
     path, SsrMode,
 };
 
-use pages::{library::LibraryPage, record::RecordPage, share::SharePage, video::VideoPage, NotFound};
+use pages::{edit::EditPage, library::LibraryPage, record::RecordPage, share::SharePage, video::VideoPage, NotFound};
 
 /// The HTML document around the app. Used by the server for every page.
 pub fn shell(options: LeptosOptions) -> impl IntoView {
@@ -53,6 +53,7 @@ pub fn App() -> impl IntoView {
                 <Route path=path!("/") view=LibraryPage/>
                 <Route path=path!("/record") view=RecordPage/>
                 <Route path=path!("/v/:id") view=VideoPage/>
+                <Route path=path!("/v/:id/edit") view=EditPage/>
                 // Rendered fully on the server so link previews (Open Graph tags) are in <head>.
                 <Route path=path!("/s/:token") view=SharePage ssr=SsrMode::Async/>
             </Routes>

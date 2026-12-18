@@ -2,7 +2,8 @@
 //!
 //! Two lanes so a long re-encode never delays the "link works seconds after stop" step:
 //! - fast: `finalize` (join chunks, remux to a seekable file, thumbnail), `cleanup`
-//! - slow: `transcode` (re-encode to a smaller H.264/AAC MP4)
+//! - slow: `transcode` (re-encode to a smaller H.264/AAC MP4), `clean` (remove background
+//!   noise), `render` (apply the owner's edits and sound choice to the shared file)
 
 use std::{path::Path, process::Stdio, sync::Arc, time::Duration};
 
@@ -11,7 +12,9 @@ use sqlx::SqlitePool;
 use tokio::{process::Command, sync::Notify};
 
 use crate::{
-    ai, db,
+    ai, db, denoise,
+    edits::Cuts,
+    media::{self, clean},
     models::{self, status, PlaybackUpdate},
     now_millis,
     storage::ext_for_mime,
@@ -24,6 +27,8 @@ pub mod kind {
     pub const CLEANUP: &str = "cleanup";
     pub const TRANSCRIBE: &str = "transcribe";
     pub const SUMMARIZE: &str = "summarize";
+    pub const CLEAN: &str = "clean";
+    pub const RENDER: &str = "render";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +49,7 @@ impl Lane {
     }
     fn for_kind(kind: &str) -> Self {
         match kind {
-            kind::TRANSCODE => Lane::Slow,
+            kind::TRANSCODE | kind::CLEAN | kind::RENDER => Lane::Slow,
             kind::TRANSCRIBE | kind::SUMMARIZE => Lane::Ai,
             _ => Lane::Fast,
         }
@@ -232,6 +237,8 @@ async fn run(ctx: &Ctx, job: &ClaimedJob) -> anyhow::Result<()> {
         kind::CLEANUP => cleanup(ctx, &job.video_id).await,
         kind::TRANSCRIBE => transcribe(ctx, &job.video_id).await,
         kind::SUMMARIZE => summarize(ctx, &job.video_id).await,
+        kind::CLEAN => clean_sound(ctx, &job.video_id).await,
+        kind::RENDER => render(ctx, &job.video_id).await,
         other => anyhow::bail!("unknown job kind {other}"),
     }
 }
@@ -275,6 +282,9 @@ async fn finalize(ctx: &Ctx, id: &str) -> anyhow::Result<()> {
     let v = out.video();
     let size = tokio::fs::metadata(&play).await.ok().map(|m| m.len() as i64);
     let duration_ms = out.duration_ms().or(video.duration_ms);
+    // Mark the overview pending before the video turns playable, so a page that sees the
+    // video also sees the overview on its way.
+    ai::reset(&ctx.db, id).await?;
     models::set_playback(
         &ctx.db,
         id,
@@ -289,6 +299,8 @@ async fn finalize(ctx: &Ctx, id: &str) -> anyhow::Result<()> {
     )
     .await?;
 
+    media::create(&ctx.db, id, play_name, duration_ms).await?;
+
     // Thumbnail failures shouldn't fail the video.
     let at = duration_ms.map(|d| (d as f64 / 1000.0 / 2.0).min(1.0)).unwrap_or(0.0);
     if let Err(e) = make_thumbnail(ctx, id, &play, at).await {
@@ -296,7 +308,6 @@ async fn finalize(ctx: &Ctx, id: &str) -> anyhow::Result<()> {
     }
 
     ctx.jobs.enqueue(&ctx.db, id, kind::TRANSCODE).await?;
-    ai::reset(&ctx.db, id).await?;
     ctx.jobs.enqueue(&ctx.db, id, kind::TRANSCRIBE).await?;
     Ok(())
 }
@@ -312,7 +323,9 @@ async fn transcribe(ctx: &Ctx, id: &str) -> anyhow::Result<()> {
         let msg = "AI overview isn't set up yet. Add DEEPGRAM_API_KEY (or CF_ACCOUNT_ID and CF_API_TOKEN) for transcripts, and ANTHROPIC_API_KEY for summaries.";
         return ai::set_status(&ctx.db, id, s::UNAVAILABLE, Some(msg)).await.map_err(Into::into);
     };
-    let Some(file) = video.playback_file.clone() else { anyhow::bail!("video isn't playable yet") };
+    // Always the uncut recording: transcript times are on its timeline.
+    let base = media::get(&ctx.db, id).await?.map(|m| m.base_file);
+    let Some(file) = base.or(video.playback_file.clone()) else { anyhow::bail!("video isn't playable yet") };
     let source = ctx.storage.file_path(id, &file)?;
     if !probe(ctx, &source).await?.has_audio() {
         return ai::set_status(&ctx.db, id, s::UNAVAILABLE, Some("This recording has no audio.")).await.map_err(Into::into);
@@ -371,6 +384,13 @@ async fn transcribe(ctx: &Ctx, id: &str) -> anyhow::Result<()> {
     ai::save_transcript(&ctx.db, id, &segments, language.as_deref()).await?;
     let vtt = ctx.storage.file_path(id, "captions.vtt")?;
     tokio::fs::write(&vtt, ai::to_vtt(&segments)).await?;
+    if let Some(m) = media::get(&ctx.db, id).await? {
+        let applied = m.applied_cuts();
+        if !applied.is_empty() {
+            let file = write_edited_captions(ctx, id, &applied, segments.clone()).await?;
+            media::set_captions(&ctx.db, id, Some(&file)).await?;
+        }
+    }
     tracing::info!(video = id, provider = ?transcriber, lines = segments.len(), language = ?language, "transcribed");
 
     if cfg.can_summarize() {
@@ -437,7 +457,7 @@ async fn transcode(ctx: &Ctx, id: &str) -> anyhow::Result<()> {
         "-preset".into(), ctx.config.transcode_preset.clone(),
         "-crf".into(), ctx.config.transcode_crf.to_string(),
         "-pix_fmt".into(), "yuv420p".into(),
-        "-vf".into(), "scale='trunc(min(1920,iw)/2)*2':-2".into(),
+        "-vf".into(), "scale='trunc(min(2560,iw)/2)*2':-2".into(),
         "-c:a".into(), "aac".into(), "-b:a".into(), "128k".into(),
         "-movflags".into(), "+faststart".into(),
         "-max_muxing_queue_size".into(), "1024".into(),
@@ -467,18 +487,253 @@ async fn transcode(ctx: &Ctx, id: &str) -> anyhow::Result<()> {
         },
     )
     .await?;
+    media::create(&ctx.db, id, "video.mp4", out.duration_ms()).await?;
+    ctx.jobs.enqueue(&ctx.db, id, kind::CLEAN).await?;
     ctx.jobs.enqueue_at(&ctx.db, id, kind::CLEANUP, now_millis() + CLEANUP_DELAY_MS).await?;
     Ok(())
 }
 
-/// Removes intermediate files once the final MP4 is in place.
-async fn cleanup(ctx: &Ctx, id: &str) -> anyhow::Result<()> {
-    let Some(video) = models::get_video(&ctx.db, id).await? else { return Ok(()) };
-    if video.playback_file.as_deref() != Some("video.mp4") {
+/// "Clean sound": keeps a copy of the original sound, then makes a cleaned version (background
+/// noise removed, volume evened out). The render job puts whichever the owner wants in the video.
+async fn clean_sound(ctx: &Ctx, id: &str) -> anyhow::Result<()> {
+    let Some(m) = media::get(&ctx.db, id).await? else { return Ok(()) };
+    if !m.is_final_base() || m.clean_state == clean::READY {
         return Ok(());
     }
+    let base = ctx.storage.file_path(id, &m.base_file)?;
+    if !denoise::available() || !probe(ctx, &base).await?.has_audio() {
+        media::set_clean(&ctx.db, id, clean::NONE, None, None, None).await?;
+        return Ok(());
+    }
+    match make_clean_audio(ctx, id, &base).await {
+        Ok(peaks) => {
+            media::set_clean(&ctx.db, id, clean::READY, Some("audio.orig.m4a"), Some("audio.clean.m4a"), Some(&peaks)).await?;
+            ctx.jobs.enqueue(&ctx.db, id, kind::RENDER).await?;
+        }
+        Err(e) => {
+            // The video plays fine with its original sound; don't retry a long CPU job.
+            tracing::warn!(video = id, "clean sound failed: {e:#}");
+            media::set_clean(&ctx.db, id, clean::FAILED, None, None, None).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn make_clean_audio(ctx: &Ctx, id: &str, base: &Path) -> anyhow::Result<Vec<u8>> {
+    let orig = ctx.storage.file_path(id, "audio.orig.m4a")?;
+    let tmp = tmp_path(&orig);
+    let args: Vec<String> = vec![
+        "-y".into(), "-hide_banner".into(), "-loglevel".into(), "error".into(),
+        "-i".into(), base.to_string_lossy().into(),
+        "-map".into(), "0:a:0".into(), "-vn".into(), "-c:a".into(), "copy".into(),
+        "-movflags".into(), "+faststart".into(), "-f".into(), "mp4".into(), tmp.to_string_lossy().into(),
+    ];
+    ffmpeg(ctx, &args, Duration::from_secs(30 * 60)).await?;
+    tokio::fs::rename(&tmp, &orig).await?;
+
+    let cleaned = ctx.storage.file_path(id, "audio.clean.m4a")?;
+    let tmp = tmp_path(&cleaned);
+    let bin = ctx.config.ffmpeg_bin.clone();
+    let (src, out) = (base.to_path_buf(), tmp.clone());
+    // ffmpeg decodes to raw samples → the model cleans them → ffmpeg evens out the volume and
+    // encodes AAC. Streams through pipes, so even long recordings need little memory or disk.
+    let peaks = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        use std::process::{Command, Stdio};
+        let mut decode = Command::new(&bin)
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&src)
+            .args(["-map", "0:a:0", "-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut encode = Command::new(&bin)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "f32le", "-ar", "48000", "-ac", "1", "-i", "-"])
+            .args(["-af", "highpass=f=70,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000"])
+            .args(["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-f", "mp4"])
+            .arg(&out)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let result = denoise::clean_stream(decode.stdout.take().expect("piped"), encode.stdin.take().expect("piped"));
+        if result.is_err() {
+            let _ = decode.kill();
+            let _ = encode.kill();
+        }
+        let (d, e) = (decode.wait()?, encode.wait()?);
+        let peaks = result?;
+        anyhow::ensure!(d.success() && e.success(), "ffmpeg failed while cleaning the sound ({d}, {e})");
+        Ok(peaks)
+    })
+    .await??;
+    tokio::fs::rename(&tmp, &cleaned).await?;
+    Ok(peaks)
+}
+
+/// Makes the shared video match the owner's choices: the sound (clean or original) and the
+/// edits. The uncut recording is kept, so any edit can be undone later.
+async fn render(ctx: &Ctx, id: &str) -> anyhow::Result<()> {
+    let Some(video) = models::get_video(&ctx.db, id).await? else { return Ok(()) };
+    let Some(m) = media::get(&ctx.db, id).await? else { return Ok(()) };
+    if !m.is_final_base() {
+        return Ok(()); // the background re-encode finishes first, then this runs again
+    }
+    let (rev, cuts, applied) = (m.rev, m.cuts(), m.applied_cuts());
+    let want_audio = m.wanted_audio();
+    let up_to_date = m.base_audio == want_audio
+        && cuts == applied
+        && (!cuts.is_empty() || video.playback_file.as_deref() == Some(m.base_file.as_str()));
+    if up_to_date {
+        return Ok(());
+    }
+    let result = async {
+        // 1. Swap the sound in the uncut recording (a quick copy, no re-encode).
+        let mut base = m.base_file.clone();
+        let mut base_duration = m.base_duration_ms;
+        if m.base_audio != want_audio {
+            let audio = if want_audio == "clean" { m.clean_audio.clone() } else { m.original_audio.clone() };
+            if let Some(audio) = audio {
+                let name = format!("video-{}.mp4", now_millis());
+                let dst = ctx.storage.file_path(id, &name)?;
+                let tmp = tmp_path(&dst);
+                let args: Vec<String> = vec![
+                    "-y".into(), "-hide_banner".into(), "-loglevel".into(), "error".into(),
+                    "-i".into(), ctx.storage.file_path(id, &base)?.to_string_lossy().into(),
+                    "-i".into(), ctx.storage.file_path(id, &audio)?.to_string_lossy().into(),
+                    "-map".into(), "0:v:0".into(), "-map".into(), "1:a:0".into(), "-c".into(), "copy".into(),
+                    "-movflags".into(), "+faststart".into(), "-f".into(), "mp4".into(), tmp.to_string_lossy().into(),
+                ];
+                ffmpeg(ctx, &args, Duration::from_secs(30 * 60)).await?;
+                tokio::fs::rename(&tmp, &dst).await?;
+                base_duration = probe(ctx, &dst).await?.duration_ms().or(base_duration);
+                media::set_base(&ctx.db, id, &name, want_audio, base_duration).await?;
+                base = name;
+            }
+        }
+        // 2. Cut out the removed parts (re-encodes), or share the uncut recording as is.
+        let duration = base_duration.or(video.duration_ms).unwrap_or(0);
+        let file = if cuts.is_empty() { base.clone() } else { cut_video(ctx, id, &base, &cuts, duration).await? };
+        let path = ctx.storage.file_path(id, &file)?;
+        let out = probe(ctx, &path).await?;
+        let v = out.video();
+        let captions = match (cuts.is_empty(), ai::get(&ctx.db, id).await?) {
+            (false, Some(row)) if row.transcript_json.is_some() => {
+                Some(write_edited_captions(ctx, id, &cuts, row.transcript()).await?)
+            }
+            _ => None,
+        };
+        let playback = PlaybackUpdate {
+            file: &file,
+            mime: "video/mp4",
+            duration_ms: out.duration_ms(),
+            width: v.and_then(|s| s.width),
+            height: v.and_then(|s| s.height),
+            size_bytes: tokio::fs::metadata(&path).await.ok().map(|m| m.len() as i64),
+        };
+        media::apply(&ctx.db, id, &applied, &cuts, rev, playback, captions.as_deref()).await?;
+        if cuts != applied {
+            let at = out.duration_ms().map(|d| (d as f64 / 1000.0 / 2.0).min(1.0)).unwrap_or(0.0);
+            if let Err(e) = make_thumbnail(ctx, id, &path, at).await {
+                tracing::warn!(video = id, "thumbnail failed: {e:#}");
+            }
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(e) = result {
+        tracing::warn!(video = id, "render failed: {e:#}");
+        media::set_render_error(&ctx.db, id, "Your edits couldn't be saved into the video. Try saving again.").await?;
+        return Err(Permanent(format!("{e:#}")).into());
+    }
+    // Saved again while this ran: go again with the newest edits.
+    if media::get(&ctx.db, id).await?.is_some_and(|now| now.rev != rev || now.clean_sound != m.clean_sound) {
+        ctx.jobs.enqueue(&ctx.db, id, kind::RENDER).await?;
+    }
+    ctx.jobs.enqueue_at(&ctx.db, id, kind::CLEANUP, now_millis() + CLEANUP_DELAY_MS).await?;
+    Ok(())
+}
+
+/// The ffmpeg filter that keeps `kept` parts (ms) of input 0 and joins them.
+pub fn cut_filter(kept: &[(i64, i64)], with_audio: bool) -> String {
+    let secs = |ms: i64| format!("{:.3}", ms as f64 / 1000.0);
+    let mut graph = String::new();
+    let mut joins = String::new();
+    for (i, &(a, b)) in kept.iter().enumerate() {
+        graph.push_str(&format!("[0:v:0]trim=start={}:end={},setpts=PTS-STARTPTS[v{i}];", secs(a), secs(b)));
+        joins.push_str(&format!("[v{i}]"));
+        if with_audio {
+            graph.push_str(&format!("[0:a:0]atrim=start={}:end={},asetpts=PTS-STARTPTS[a{i}];", secs(a), secs(b)));
+            joins.push_str(&format!("[a{i}]"));
+        }
+    }
+    graph.push_str(&format!("{joins}concat=n={}:v=1:a={}[v]{}", kept.len(), u8::from(with_audio), if with_audio { "[a]" } else { "" }));
+    graph
+}
+
+async fn cut_video(ctx: &Ctx, id: &str, base: &str, cuts: &Cuts, duration_ms: i64) -> anyhow::Result<String> {
+    let src = ctx.storage.file_path(id, base)?;
+    let with_audio = probe(ctx, &src).await?.has_audio();
+    let kept = cuts.kept(duration_ms);
+    anyhow::ensure!(!kept.is_empty(), "nothing left after the edits");
+    let name = format!("cut-{}.mp4", now_millis());
+    let dst = ctx.storage.file_path(id, &name)?;
+    let tmp = tmp_path(&dst);
+    let mut args: Vec<String> = vec![
+        "-y".into(), "-hide_banner".into(), "-loglevel".into(), "error".into(),
+        "-i".into(), src.to_string_lossy().into(),
+        "-filter_complex".into(), cut_filter(&kept, with_audio),
+        "-map".into(), "[v]".into(),
+    ];
+    if with_audio {
+        args.extend(["-map".into(), "[a]".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "128k".into()]);
+    }
+    args.extend([
+        "-c:v".into(), "libx264".into(),
+        "-preset".into(), ctx.config.transcode_preset.clone(),
+        "-crf".into(), ctx.config.transcode_crf.to_string(),
+        "-pix_fmt".into(), "yuv420p".into(),
+        "-movflags".into(), "+faststart".into(),
+        "-max_muxing_queue_size".into(), "1024".into(),
+        "-f".into(), "mp4".into(), tmp.to_string_lossy().into(),
+    ]);
+    ffmpeg(ctx, &args, Duration::from_secs(4 * 3600)).await?;
+    tokio::fs::rename(&tmp, &dst).await?;
+    Ok(name)
+}
+
+async fn write_edited_captions(ctx: &Ctx, id: &str, cuts: &Cuts, segments: Vec<ai::Segment>) -> anyhow::Result<String> {
+    let name = format!("captions-{}.vtt", now_millis());
+    tokio::fs::write(ctx.storage.file_path(id, &name)?, ai::to_vtt(&cuts.map_segments(segments))).await?;
+    Ok(name)
+}
+
+/// Removes intermediate files once the final MP4 is in place, and files earlier edits replaced.
+/// Runs an hour later so people who were mid-way through watching an older file can finish.
+async fn cleanup(ctx: &Ctx, id: &str) -> anyhow::Result<()> {
+    let Some(video) = models::get_video(&ctx.db, id).await? else { return Ok(()) };
+    let Some(playback) = video.playback_file.clone() else { return Ok(()) };
+    if playback.starts_with("play.") {
+        return Ok(());
+    }
+    let m = media::get(&ctx.db, id).await?;
+    let base = m.as_ref().map(|m| m.base_file.clone()).unwrap_or_else(|| playback.clone());
+    if base.starts_with("play.") {
+        return Ok(());
+    }
+    let captions = m.as_ref().and_then(|m| m.captions_file.clone());
+    let keep = |name: &str| name == playback || name == base || Some(name) == captions.as_deref();
     for f in ["raw.webm", "raw.mp4", "play.webm", "play.mp4"] {
         ctx.storage.remove_file(id, f).await;
+    }
+    let mut dir = tokio::fs::read_dir(ctx.storage.video_dir(id)?).await?;
+    while let Some(entry) = dir.next_entry().await? {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let replaced = (name == "video.mp4" || (name.starts_with("video-") || name.starts_with("cut-")) && name.ends_with(".mp4"))
+            || (name.starts_with("captions-") && name.ends_with(".vtt"));
+        if replaced && !keep(&name) {
+            ctx.storage.remove_file(id, &name).await;
+        }
     }
     Ok(())
 }
@@ -663,6 +918,17 @@ mod tests {
         assert_eq!(p.duration_ms(), Some(12345));
         let p: Probe = serde_json::from_str(r#"{"streams":[],"format":{"duration":"N/A"}}"#).unwrap();
         assert_eq!(p.duration_ms(), None);
+    }
+
+    #[test]
+    fn builds_cut_filter() {
+        assert_eq!(
+            cut_filter(&[(0, 1500), (4000, 6000)], true),
+            "[0:v:0]trim=start=0.000:end=1.500,setpts=PTS-STARTPTS[v0];[0:a:0]atrim=start=0.000:end=1.500,asetpts=PTS-STARTPTS[a0];\
+             [0:v:0]trim=start=4.000:end=6.000,setpts=PTS-STARTPTS[v1];[0:a:0]atrim=start=4.000:end=6.000,asetpts=PTS-STARTPTS[a1];\
+             [v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]"
+        );
+        assert_eq!(cut_filter(&[(0, 1000)], false), "[0:v:0]trim=start=0.000:end=1.000,setpts=PTS-STARTPTS[v0];[v0]concat=n=1:v=1:a=0[v]");
     }
 
     #[test]

@@ -587,6 +587,53 @@ pub async fn recent_guest_reactions(db: &SqlitePool, video_id: &str, key: &str, 
     .await
 }
 
+/// Videos this user has watched (by video id).
+pub async fn watched_video_ids(db: &SqlitePool, user_id: &str) -> sqlx::Result<std::collections::HashSet<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT video_id FROM views WHERE user_id = ?").bind(user_id).fetch_all(db).await?;
+    Ok(rows.into_iter().map(|(v,)| v).collect())
+}
+
+/// Something that happened on one of the user's videos.
+#[derive(Clone, Debug, FromRow, Serialize, Deserialize)]
+pub struct Activity {
+    /// comment | reaction | view
+    pub kind: String,
+    pub video_id: String,
+    pub video_title: String,
+    pub who: String,
+    pub is_guest: bool,
+    /// Comment text or the emoji.
+    pub text: Option<String>,
+    pub timestamp_ms: Option<i64>,
+    pub at: i64,
+}
+
+/// Newest comments, reactions and views by other people on the user's videos.
+pub async fn activity_for(db: &SqlitePool, owner_id: &str, limit: i64) -> sqlx::Result<Vec<Activity>> {
+    sqlx::query_as::<_, Activity>(
+        "SELECT * FROM ( \
+           SELECT 'comment' AS kind, c.video_id, v.title AS video_title, COALESCE(cu.name, c.guest_name, 'Someone') AS who, (c.user_id IS NULL) AS is_guest, \
+                  c.body AS text, c.timestamp_ms, c.created_at AS at \
+             FROM comments c JOIN videos v ON v.id = c.video_id LEFT JOIN users cu ON cu.id = c.user_id \
+            WHERE v.owner_id = ?1 AND c.user_id IS NOT ?1 \
+           UNION ALL \
+           SELECT 'reaction', r.video_id, v.title, COALESCE(u.name, r.guest_name, 'Someone with the link'), (r.user_id IS NULL), \
+                  r.emoji, r.timestamp_ms, r.created_at \
+             FROM reactions r JOIN videos v ON v.id = r.video_id LEFT JOIN users u ON u.id = r.user_id \
+            WHERE v.owner_id = ?1 AND r.user_id IS NOT ?1 \
+           UNION ALL \
+           SELECT 'view', w.video_id, v.title, COALESCE(u.name, 'Someone with the link'), (w.user_id IS NULL), \
+                  NULL, NULL, w.first_at \
+             FROM views w JOIN videos v ON v.id = w.video_id LEFT JOIN users u ON u.id = w.user_id \
+            WHERE v.owner_id = ?1 AND w.user_id IS NOT ?1 \
+         ) ORDER BY at DESC LIMIT ?2",
+    )
+    .bind(owner_id)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,6 +706,39 @@ mod tests {
         assert_eq!(list_reactions(&db, &v.id).await.unwrap().len(), 1);
         delete_video(&db, &v.id).await.unwrap();
         assert!(get_reaction(&db, &mine.id).await.unwrap().is_none(), "reactions go with the video");
+    }
+
+    #[tokio::test]
+    async fn activity_lists_what_others_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::connect(&dir.path().join("t.sqlite")).await.unwrap();
+        let owner = upsert_user(&db, "owner@acme.com", None).await.unwrap();
+        let sam = upsert_user(&db, "sam@acme.com", None).await.unwrap();
+        let v = create_video(&db, &owner.id, "Demo", None).await.unwrap();
+        add_comment(&db, &v.id, Author::User(&owner.id), "My own note", None).await.unwrap();
+        add_comment(&db, &v.id, Author::User(&sam.id), "Looks good", Some(4200)).await.unwrap();
+        add_comment(&db, &v.id, Author::Guest("Jan"), "Question", None).await.unwrap();
+        add_reaction(&db, &v.id, Reactor::User(&sam.id), "👏", Some(1500)).await.unwrap();
+        record_view(&db, &v.id, Viewer::User(&sam.id), 4000, true).await.unwrap();
+        record_view(&db, &v.id, Viewer::User(&owner.id), 4000, true).await.unwrap();
+        let items = activity_for(&db, &owner.id, 10).await.unwrap();
+        let mut kinds: Vec<(String, String)> = items.iter().map(|a| (a.kind.clone(), a.who.clone())).collect();
+        kinds.sort();
+        assert_eq!(
+            kinds,
+            vec![
+                ("comment".into(), "Jan".into()),
+                ("comment".into(), "Sam".into()),
+                ("reaction".into(), "Sam".into()),
+                ("view".into(), "Sam".into()),
+            ],
+            "the owner's own comment and view are left out"
+        );
+        let c = items.iter().find(|a| a.kind == "comment" && a.who == "Sam").unwrap();
+        assert_eq!((c.text.as_deref(), c.timestamp_ms, c.video_title.as_str(), c.is_guest), (Some("Looks good"), Some(4200), "Demo", false));
+        assert!(items.iter().any(|a| a.who == "Jan" && a.is_guest));
+        assert!(activity_for(&db, &sam.id, 10).await.unwrap().is_empty());
+        assert!(watched_video_ids(&db, &sam.id).await.unwrap().contains(&v.id));
     }
 
     #[test]

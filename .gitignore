@@ -4,3 +4,4 @@
 .env
 e2e-screenshots/
 node_modules/
+public/assets/vendor/

@@ -143,7 +143,7 @@ impl Config {
             ffprobe_bin: var("FFPROBE_BIN").unwrap_or_else(|| "ffprobe".into()),
             max_chunk_bytes: var("MAX_CHUNK_BYTES").and_then(|v| v.parse().ok()).unwrap_or(64 * 1024 * 1024),
             transcode_preset: var("TRANSCODE_PRESET").unwrap_or_else(|| "veryfast".into()),
-            transcode_crf: var("TRANSCODE_CRF").and_then(|v| v.parse().ok()).unwrap_or(28),
+            transcode_crf: var("TRANSCODE_CRF").and_then(|v| v.parse().ok()).unwrap_or(22),
             alert_webhook_url: var("ALERT_WEBHOOK_URL"),
             ai: AiConfig {
                 transcribe_provider: var("TRANSCRIBE_PROVIDER").unwrap_or_else(|| "auto".into()).to_lowercase(),

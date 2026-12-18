@@ -55,12 +55,136 @@ pub fn RecordPage() -> impl IntoView {
             } else {
                 view! {
                     <AppShell>
-                        <div class="record-page"><RecorderPanel st popup=false/></div>
+                        <div class="record-page">
+                            <div class="page-head">
+                                <h1>"New recording"</h1>
+                                <p class="muted">"Pick what to capture. Your link is ready the moment you stop."</p>
+                            </div>
+                            <div class="rec-layout">
+                                <Stage st/>
+                                <RecorderPanel st popup=false/>
+                            </div>
+                        </div>
                     </AppShell>
                 }
                 .into_any()
             }
         }}
+    }
+}
+
+fn is_live(phase: &str) -> bool {
+    matches!(phase, "recording" | "paused")
+}
+
+/// The big area next to the settings: what you're about to record, then the live timer.
+#[component]
+fn Stage(st: RwSignal<RecState>) -> impl IntoView {
+    let phase = Memo::new(move |_| st.read().phase.clone());
+    view! {
+        <section class="rec-stage" class:live=move || is_live(&phase.get()) aria-label="Preview">
+            {move || if is_live(&phase.get()) {
+                view! { <LiveCard st/> }.into_any()
+            } else if phase.get() == "countdown" {
+                view! {
+                    <div class="rec-stage-text">
+                        <div class="countdown-ring">{move || st.read().countdown}</div>
+                        <b>"Get ready"</b>
+                        <span>"Switch to what you want to show. Recording starts in a moment."</span>
+                    </div>
+                }.into_any()
+            } else {
+                let cam = move || st.read().camera_on;
+                view! {
+                    <div class="rec-stage-text">
+                        <Icon name="monitor" size=36/>
+                        <b>"Your screen shows here"</b>
+                        <span>"After you press Start, Chrome asks which tab, window or screen to share."</span>
+                        <Show when=cam>
+                            <span class="stage-cam">
+                                <Icon name="video" size=14/>
+                                "Your camera bubble floats on top. Drag it anywhere; it's recorded with your screen."
+                            </span>
+                        </Show>
+                    </div>
+                }.into_any()
+            }}
+        </section>
+    }
+}
+
+/// Timer and controls while recording.
+#[component]
+fn LiveCard(st: RwSignal<RecState>) -> impl IntoView {
+    let paused = move || st.read().phase == "paused";
+    let stop = move |_| {
+        spawn_local(async move {
+            let _ = recorder::stop_recording().await;
+        })
+    };
+    let discard = move |_| {
+        if window().confirm_with_message("Discard this recording?").unwrap_or(false) {
+            spawn_local(async move {
+                let _ = recorder::cancel_recording().await;
+            })
+        }
+    };
+    let restart = move |_| {
+        if window().confirm_with_message("Start over? This recording is discarded.").unwrap_or(false) {
+            spawn_local(async move {
+                let _ = recorder::cancel_recording().await;
+                let _ = recorder::start_recording(String::new()).await;
+            })
+        }
+    };
+    let what = move || if st.read().camera_on { "Recording your screen and camera" } else { "Recording your screen" };
+    view! {
+        <div class="live-card">
+            <div class="live-status" class:paused=paused>
+                <span class="rec-dot" class:paused=paused></span>
+                {move || if paused() { "Paused".to_string() } else { what().to_string() }}
+            </div>
+            <div class="live-timer" role="timer" aria-live="off">{move || clock(st.read().elapsed_ms)}</div>
+            <p class="live-sub">"Switch to the tab you're presenting. This page keeps recording in the background, and so does Chrome's “Stop sharing” bar."</p>
+            <div class="live-controls" role="toolbar" aria-label="Recording controls">
+                <button class="btn square" title="Discard" aria-label="Discard recording" on:click=discard>
+                    <Icon name="trash" size=18/>
+                </button>
+                <button class="btn square" title="Start over" aria-label="Start over" on:click=restart>
+                    <Icon name="restart" size=18/>
+                </button>
+                <button class="btn" on:click=move |_| if paused() { recorder::resume_recording() } else { recorder::pause_recording() }>
+                    {move || if paused() {
+                        view! { <Icon name="play" size=18/>"Resume" }.into_any()
+                    } else {
+                        view! { <Icon name="pause" size=18/>"Pause" }.into_any()
+                    }}
+                </button>
+                <button class="btn stop" on:click=stop>
+                    <span class="stop-glyph"></span>
+                    "Stop recording"
+                </button>
+            </div>
+            <div class="upload-line" class:offline=move || st.read().offline>
+                {move || {
+                    let s = st.read();
+                    if s.offline {
+                        view! {
+                            <Icon name="alert" size=14/>
+                            <span>{format!("Connection lost. {}s waiting to upload; keep going, we'll retry", s.pending * 2)}</span>
+                        }
+                        .into_any()
+                    } else {
+                        view! {
+                            <Icon name="cloud" size=14/>
+                            <span>{format!("Saved as you go · {}s uploaded", s.uploaded * 2)}</span>
+                        }
+                        .into_any()
+                    }
+                }}
+            </div>
+            <p class="live-keys">"Space to pause · Esc to stop"</p>
+        </div>
     }
 }
 
@@ -86,11 +210,6 @@ fn RecorderPanel(st: RwSignal<RecState>, popup: bool) -> impl IntoView {
             let _ = recorder::start_recording(String::new()).await;
         });
     };
-    let stop = move |_| {
-        spawn_local(async move {
-            let _ = recorder::stop_recording().await;
-        })
-    };
     let cancel = move |_| {
         spawn_local(async move {
             let _ = recorder::cancel_recording().await;
@@ -106,62 +225,116 @@ fn RecorderPanel(st: RwSignal<RecState>, popup: bool) -> impl IntoView {
             .collect_view()
     };
 
+    let set_touchup = move |name: &'static str, on: bool| {
+        spawn_local(async move {
+            let _ = recorder::set_touchup(name, on).await;
+        });
+    };
+
     let setup = move || {
         let cam_on = move || st.read().camera_on;
         let mic_on = move || st.read().mic_on;
+        let blur = move || st.read().blur;
+        let light = move || st.read().light;
         view! {
-            <div class="segmented" role="radiogroup" aria-label="What to record">
+            <div class="field-label" id="capture-label">"Capture"</div>
+            <div class="segmented" role="radiogroup" aria-labelledby="capture-label">
                 <button role="radio" class:active=cam_on aria-checked=move || cam_on().to_string() on:click=move |_| if !cam_on() { set_camera(true) }>
                     <Icon name="video" size=16/>
-                    "Screen + Cam"
+                    "Screen + camera"
                 </button>
                 <button role="radio" class:active=move || !cam_on() aria-checked=move || (!cam_on()).to_string() on:click=move |_| if cam_on() { set_camera(false) }>
                     <Icon name="monitor" size=16/>
                     "Screen only"
                 </button>
             </div>
+            <label class="field-label" for="rec-camera">"Camera"</label>
             <div class="device" class:off=move || !cam_on()>
                 <span class="device-icon">{move || view! { <Icon name=if cam_on() { "video" } else { "video-off" }/> }}</span>
                 <select
+                    id="rec-camera"
                     aria-label="Camera"
-                    disabled=move || !cam_on()
-                    prop:value=move || st.read().camera_id.clone()
+                    prop:value=move || if cam_on() { st.read().camera_id.clone() } else { "off".to_string() }
                     on:change=move |ev| {
                         let id = event_target_value(&ev);
                         spawn_local(async move {
-                            let _ = recorder::set_camera(true, id).await;
+                            if id == "off" {
+                                let _ = recorder::set_camera(false, String::new()).await;
+                            } else {
+                                let _ = recorder::set_camera(true, id).await;
+                            }
                         });
                     }
                 >
-                    <option value="">{move || if cam_on() { "Default camera" } else { "No camera" }}</option>
+                    <option value="">"Default camera"</option>
                     {move || device_options("camera")}
+                    <option value="off">"No camera"</option>
                 </select>
-                <button class="pill-toggle" class:on=cam_on aria-label="Camera on/off" on:click=move |_| set_camera(!cam_on())>
-                    {move || if cam_on() { "On" } else { "Off" }}
-                </button>
             </div>
+            <label class="field-label" for="rec-mic">"Microphone"</label>
             <div class="device" class:off=move || !mic_on()>
                 <span class="device-icon">{move || view! { <Icon name=if mic_on() { "mic" } else { "mic-off" }/> }}</span>
                 <select
+                    id="rec-mic"
                     aria-label="Microphone"
-                    disabled=move || !mic_on()
-                    prop:value=move || st.read().mic_id.clone()
+                    prop:value=move || if mic_on() { st.read().mic_id.clone() } else { "off".to_string() }
                     on:change=move |ev| {
                         let id = event_target_value(&ev);
-                        spawn_local(async move {
-                            let _ = recorder::set_microphone(true, id).await;
-                        });
+                        if id == "off" {
+                            set_mic(false);
+                        } else {
+                            spawn_local(async move {
+                                let _ = recorder::set_microphone(true, id).await;
+                            });
+                        }
                     }
                 >
-                    <option value="">{move || if mic_on() { "Default microphone" } else { "No microphone" }}</option>
+                    <option value="">"Default microphone"</option>
                     {move || device_options("mic")}
+                    <option value="off">"No microphone"</option>
                 </select>
-                <button class="pill-toggle" class:on=mic_on aria-label="Microphone on/off" on:click=move |_| set_mic(!mic_on())>
-                    {move || if mic_on() { "On" } else { "Off" }}
-                </button>
             </div>
-            <button class="btn record-btn" on:click=start>
-                <span class="rec-glyph"></span>
+            <div class="touchups" class:off=move || !cam_on()>
+                <div class="field-label">"Camera touch-ups"</div>
+                <label class="touch-row">
+                    <span class="touch-icon"><Icon name="aperture" size=18/></span>
+                    <span class="switch-text">
+                        <span class="rc-title">"Blur my background"</span>
+                        <span class="rc-desc">"Hides what's behind you"</span>
+                    </span>
+                    <input
+                        type="checkbox"
+                        class="switch"
+                        aria-label="Blur my background"
+                        prop:checked=blur
+                        on:change=move |ev| set_touchup("blur", event_target_checked(&ev))
+                    />
+                </label>
+                <label class="touch-row">
+                    <span class="touch-icon"><Icon name="sun" size=18/></span>
+                    <span class="switch-text">
+                        <span class="rc-title">"Fix my lighting"</span>
+                        <span class="rc-desc">"Brightens a dark or uneven face"</span>
+                    </span>
+                    <input
+                        type="checkbox"
+                        class="switch"
+                        aria-label="Fix my lighting"
+                        prop:checked=light
+                        on:change=move |ev| set_touchup("light", event_target_checked(&ev))
+                    />
+                </label>
+                {move || st.read().touch_note.clone().map(|n| view! { <p class="touch-note" role="status">{n}</p> })}
+                <Show when=move || !cam_on()>
+                    <p class="touch-note">"These apply to your camera. Turn it on to see them."</p>
+                </Show>
+            </div>
+            <p class="auto-note">
+                <Icon name="check" size=15/>
+                <span>"Sharp video and clear sound are automatic: up to 1440p, and background noise is cleaned up after you stop."</span>
+            </p>
+            <button class="btn primary record-btn" on:click=start>
+                <span class="rec-glyph light"></span>
                 "Start recording"
             </button>
             <p class="rec-tip">
@@ -171,55 +344,48 @@ fn RecorderPanel(st: RwSignal<RecState>, popup: bool) -> impl IntoView {
         }
     };
 
+    // While recording: the controls in the extension's small window, or what happens next on
+    // the full page (the timer and controls are on the stage there).
     let live = move || {
-        let paused = move || phase.get() == "paused";
-        view! {
-            <div class="live">
-                <div class="live-status">
-                    <span class="rec-dot" class:paused=paused></span>
-                    <span class="live-label">{move || if paused() { "Paused" } else { "Recording" }}</span>
+        if popup {
+            view! { <LiveCard st/> }.into_any()
+        } else {
+            view! {
+                <div class="after-stop">
+                    <span class="after-icon"><Icon name="scissors" size=18/></span>
+                    <div>
+                        <b>"After you stop"</b>
+                        <p>"You can trim it before sending. The link is ready either way and stays the same after edits. The summary and chapters appear a minute later."</p>
+                    </div>
                 </div>
-                <div class="live-timer">{move || clock(st.read().elapsed_ms)}</div>
-                <div class="control-pill">
-                    <button class="cp-stop" title="Stop & get link" aria-label="Stop & get link" on:click=stop>
-                        <span></span>
-                    </button>
-                    <span class="cp-time">{move || clock(st.read().elapsed_ms)}</span>
-                    <button
-                        class="cp-btn"
-                        title=move || if paused() { "Resume" } else { "Pause" }
-                        aria-label=move || if paused() { "Resume" } else { "Pause" }
-                        on:click=move |_| if paused() { recorder::resume_recording() } else { recorder::pause_recording() }
-                    >
-                        {move || view! { <Icon name=if paused() { "play" } else { "pause" }/> }}
-                    </button>
-                    <span class="cp-sep"></span>
-                    <button class="cp-btn" title="Discard" aria-label="Discard" on:click=cancel>
-                        <Icon name="trash"/>
-                    </button>
-                </div>
-                <div class="upload-line" class:offline=move || st.read().offline>
-                    {move || {
-                        let s = st.read();
-                        if s.offline {
-                            view! {
-                                <Icon name="alert" size=14/>
-                                <span>{format!("Connection lost. {}s waiting to upload; keep going, we'll retry", s.pending * 2)}</span>
-                            }
-                            .into_any()
-                        } else {
-                            view! {
-                                <Icon name="cloud" size=14/>
-                                <span>{format!("Saved as you go · {}s uploaded", s.uploaded * 2)}</span>
-                            }
-                            .into_any()
-                        }
-                    }}
-                </div>
-                <p class="live-hint">"Switch to what you're recording. You can stop from the camera bubble too."</p>
-            </div>
+            }
+            .into_any()
         }
     };
+
+    // Space pauses and Esc stops, while this page has focus.
+    Effect::new(move |_| {
+        let handle = window_event_listener(leptos::ev::keydown, move |ev| {
+            let p = phase.get_untracked();
+            if !is_live(&p) || super::shell::typing_in_field() {
+                return;
+            }
+            match ev.key().as_str() {
+                " " => {
+                    ev.prevent_default();
+                    if p == "paused" { recorder::resume_recording() } else { recorder::pause_recording() }
+                }
+                "Escape" => {
+                    ev.prevent_default();
+                    spawn_local(async move {
+                        let _ = recorder::stop_recording().await;
+                    });
+                }
+                _ => {}
+            }
+        });
+        on_cleanup(move || handle.remove());
+    });
 
     let body = move || match phase.get().as_str() {
         "starting" => view! {
@@ -291,11 +457,13 @@ fn RecorderPanel(st: RwSignal<RecState>, popup: bool) -> impl IntoView {
     };
 
     view! {
-        <div class="rec-panel" class:popup=popup>
-            <div class="rec-head">
-                <Logo/>
-                <span class="rec-head-sub">"New recording"</span>
-            </div>
+        <div class="rec-panel" class:popup=popup aria-label="Recording settings">
+            {popup.then(|| view! {
+                <div class="rec-head">
+                    <Logo/>
+                    <span class="rec-head-sub">"New recording"</span>
+                </div>
+            })}
             {move || st.read().message.clone().map(|m| view! {
                 <div class="notice"><Icon name="info" size=15/><span>{m}</span></div>
             })}

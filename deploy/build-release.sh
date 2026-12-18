@@ -3,6 +3,7 @@
 # The Deploy workflow (.github/workflows/deploy.yml) runs this and ships dist/ to the VPS.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+deploy/fetch-vendor.sh
 cargo leptos build --release
 rm -rf dist && mkdir -p dist
 cp target/release/reel-server dist/

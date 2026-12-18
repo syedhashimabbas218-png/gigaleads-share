@@ -25,6 +25,8 @@ extern "C" {
     pub async fn cancel_recording() -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = resetRecorder)]
     pub fn reset_recorder();
+    #[wasm_bindgen(js_name = setTouchup, catch)]
+    pub async fn set_touchup(name: &str, on: bool) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = copyText, catch)]
     pub async fn copy_text(text: String) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = downloadText)]
@@ -56,6 +58,11 @@ pub struct RecState {
     pub copied: bool,
     pub offline: bool,
     pub elapsed_ms: f64,
+    /// Camera touch-ups, remembered per browser.
+    pub blur: bool,
+    pub light: bool,
+    /// "Getting background blur ready…" or why it's unavailable.
+    pub touch_note: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]

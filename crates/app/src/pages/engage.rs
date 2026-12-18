@@ -5,10 +5,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 use leptos::{prelude::*, task::spawn_local};
 
-use super::{
-    err_text,
-    overview::{seek, PlayerClock},
-};
+use super::{err_text, overview::PlayerClock, PlayerMarks};
 use crate::{
     api::{
         add_public_reaction, add_reaction, list_reactions, list_viewers, public_reactions, public_record_view, record_view,
@@ -86,7 +83,7 @@ impl Engage {
     }
 }
 
-/// Timeline of reactions and comments under the player, and the reaction bar.
+/// The reaction bar under the player; reaction and comment markers go to the player's bar.
 #[component]
 pub fn Engagement(
     engage: Engage,
@@ -94,6 +91,9 @@ pub fn Engagement(
     /// Comments with timestamps get a marker.
     #[prop(into)]
     comments: Signal<Vec<CommentView>>,
+    /// "Comment at 1:42" next to the reactions.
+    #[prop(default = None)]
+    on_comment: Option<Callback<()>>,
 ) -> impl IntoView {
     let toasts = use_toasts();
     let clock = use_context::<PlayerClock>();
@@ -122,8 +122,8 @@ pub fn Engagement(
                     last.set(Some(r));
                     set_timeout(
                         move || {
-                            if last.get_untracked().is_some_and(|l| l.id == id) {
-                                last.set(None);
+                            if last.try_get_untracked().flatten().is_some_and(|l| l.id == id) {
+                                last.try_set(None);
                             }
                         },
                         Duration::from_secs(6),
@@ -145,9 +145,20 @@ pub fn Engagement(
         });
     };
 
+    // Markers for the player's bar.
+    if let (Some(PlayerMarks(out)), Some(d)) = (use_context::<PlayerMarks>(), duration_ms.filter(|d| *d > 0)) {
+        Effect::new(move |_| {
+            if mounted.get() {
+                let m = reactions.with(|rs| comments.with(|cs| marks(d, rs, cs)));
+                out.set(m);
+            }
+        });
+    }
+    let now_label = move || stamp(clock.map(|c| (c.0.get() * 1000.0) as i64).unwrap_or(0));
+
     view! {
-        {duration_ms.filter(|d| *d > 0).map(|d| view! { <Timeline duration_ms=d reactions comments mounted/> })}
         <div class="rx-row">
+            <div class="rx-left">
             <div class="rx-bar" role="group" aria-label="React">
                 {REACTIONS
                     .into_iter()
@@ -180,6 +191,13 @@ pub fn Engagement(
                     <button class="link-btn" on:click=undo>"Undo"</button>
                 </div>
             })}
+            </div>
+            {on_comment.map(|cb| view! {
+                <button class="btn comment-at" on:click=move |_| cb.run(())>
+                    <Icon name="message" size=16/>
+                    "Comment at "<span class="mono">{now_label}</span>
+                </button>
+            })}
         </div>
     }
 }
@@ -207,7 +225,7 @@ fn ReactButton(
                 let n = next.get_value();
                 next.set_value(n + 1);
                 floaters.update(|f| f.push(n));
-                set_timeout(move || floaters.update(|f| f.retain(|x| *x != n)), Duration::from_millis(1300));
+                set_timeout(move || { floaters.try_update(|f| f.retain(|x| *x != n)); }, Duration::from_millis(1300));
                 on_react.run(emoji);
             }
         >
@@ -224,16 +242,16 @@ fn ReactButton(
     }
 }
 
-/// One marker on the timeline: everything of one kind within a small slice of the video.
+/// One marker on the player's bar: everything of one kind within a small slice of the video.
 #[derive(Clone, PartialEq)]
-struct Mark {
-    key: String,
-    ms: i64,
-    comment: bool,
+pub struct Mark {
+    pub key: String,
+    pub ms: i64,
+    pub comment: bool,
     /// Emoji (reactions) or author name (comments) shown on the marker.
-    face: String,
-    count: usize,
-    lines: Vec<String>,
+    pub face: String,
+    pub count: usize,
+    pub lines: Vec<String>,
 }
 
 /// (moment, emoji or author, tooltip line)
@@ -286,51 +304,6 @@ fn marks(duration_ms: i64, reactions: &[ReactionView], comments: &[CommentView])
         .collect()
 }
 
-#[component]
-fn Timeline(
-    duration_ms: i64,
-    reactions: RwSignal<Vec<ReactionView>>,
-    comments: Signal<Vec<CommentView>>,
-    mounted: RwSignal<bool>,
-) -> impl IntoView {
-    let clock = use_context::<PlayerClock>();
-    let all = Memo::new(move |_| {
-        if !mounted.get() {
-            return vec![];
-        }
-        reactions.with(|rs| comments.with(|cs| marks(duration_ms, rs, cs)))
-    });
-    let progress = move || {
-        let secs = clock.map(|c| c.0.get()).unwrap_or(0.0);
-        format!("{:.2}%", (secs * 1000.0 / duration_ms as f64 * 100.0).clamp(0.0, 100.0))
-    };
-    view! {
-        <div class="timeline" class:empty=move || all.with(|m| m.is_empty())>
-            <div class="tl-track"><div class="tl-fill" style:width=progress></div></div>
-            <For each=move || all.get() key=|m| m.key.clone() let:m>
-                <button
-                    class="tl-mark"
-                    class:is-comment=m.comment
-                    style:left=format!("{:.2}%", m.ms as f64 / duration_ms as f64 * 100.0)
-                    aria-label=format!("{} at {}", if m.comment { "Comment" } else { "Reaction" }, stamp(m.ms))
-                    on:click=move |_| seek(m.ms)
-                >
-                    {if m.comment {
-                        view! { <Avatar name=m.face.clone() size=18/> }.into_any()
-                    } else {
-                        view! { <span class="tl-emoji">{m.face.clone()}</span> }.into_any()
-                    }}
-                    {(m.count > 1).then(|| view! { <span class="tl-count">{m.count}</span> })}
-                    <span class="tl-tip" role="tooltip">
-                        <span class="tl-time">{stamp(m.ms)}</span>
-                        {m.lines.iter().map(|l| view! { <span class="tl-line">{l.clone()}</span> }).collect_view()}
-                    </span>
-                </button>
-            </For>
-        </div>
-    }
-}
-
 /// "12 views" in the video header. The owner can open it to see who watched.
 #[component]
 pub fn ViewCount(video_id: String, count: i64, is_mine: bool) -> impl IntoView {
@@ -352,17 +325,16 @@ pub fn ViewCount(video_id: String, count: i64, is_mine: bool) -> impl IntoView {
         return (count > 0)
             .then(|| view! {
                 <span class="sep">"·"</span>
-                <span class="views"><Icon name="eye" size=14/>{label}</span>
+                <span class="views views-plain"><Icon name="eye" size=14/>{label}</span>
             })
             .into_any();
     }
     view! {
-        <span class="sep">"·"</span>
-        <button class="views-btn" on:click=load title="See who watched">
-            <Icon name="eye" size=14/>
+        <button class="btn views-btn" on:click=load title="See who watched">
+            <Icon name="eye" size=18/>
             {label}
         </button>
-        <Modal open title="Viewers">
+        <Modal open title="Who watched">
             <div class="viewers">
                 {move || match data.get() {
                     None => view! { <div class="spinner"></div> }.into_any(),
@@ -384,7 +356,13 @@ fn ViewerList(v: Viewers) -> impl IntoView {
         (0, o) => format!("{o} {} watched through the public link.", if o == 1 { "person" } else { "people" }),
         (t, o) => format!("{t} from your team and {o} through the public link."),
     };
+    let (team_n, outside_n) = (v.team.len(), v.outside);
     view! {
+        <div class="vw-stats">
+            <div class="vw-stat"><b>{v.total}</b><span>{if v.total == 1 { "view" } else { "views" }}</span></div>
+            <div class="vw-stat"><b>{team_n}</b><span>"from the team"</span></div>
+            <div class="vw-stat"><b>{outside_n}</b><span>"via public link"</span></div>
+        </div>
         <p class="viewers-summary">{summary}</p>
         {(!v.team.is_empty()).then(|| view! {
             <div class="field-label">"Watched"</div>

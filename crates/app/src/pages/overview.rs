@@ -70,7 +70,7 @@ pub fn poll_overview(ov: OverviewResource) {
     Effect::new(move |_| {
         if let Some(Ok(o)) = ov.get() {
             if o.in_progress() {
-                set_timeout(move || ov.refetch(), Duration::from_millis(2500));
+                super::after(Duration::from_millis(2500), move || ov.refetch());
             }
         }
     });

@@ -14,8 +14,13 @@
 //   the upload.
 
 const CHUNK_MS = 2000;
-const VIDEO_BITS = 2_500_000;
 const AUDIO_BITS = 128_000;
+// Bitrate scales with the shared screen's size: about 4.7 Mbps at 1080p, 8 Mbps at 1440p.
+// Screen text needs far more bits than a camera picture to stay sharp when you scroll.
+function videoBitsFor(width, height) {
+  const bits = Math.round((width || 1920) * (height || 1080) * 30 * 0.075);
+  return Math.min(8_000_000, Math.max(3_000_000, bits));
+}
 // WebM first: Chrome's WebM recorder delivers a chunk every CHUNK_MS, which is what makes
 // upload-while-recording work. Chrome's MP4 recorder holds everything until stop unless a
 // keyframe interval is forced (only recent versions support that, and it can't be detected).
@@ -94,6 +99,9 @@ function emit() {
     pending: queue.length,
     offline: s.offline,
     elapsed_ms: elapsedMs(),
+    blur: touch.blur,
+    light: touch.light,
+    touch_note: touch.note,
   };
   window.dispatchEvent(new CustomEvent("reel:recorder", { detail: JSON.stringify(snapshot) }));
   updateBubbleControls();
@@ -130,7 +138,8 @@ export async function refreshDevices() {
 const BUBBLE_CSS = `
   html,body{margin:0;height:100%;background:#111114;overflow:hidden;font-family:Inter,system-ui,sans-serif}
   .wrap{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center}
-  video{width:min(100vw,100vh);height:min(100vw,100vh);border-radius:50%;object-fit:cover;transform:scaleX(-1);background:#222}
+  video,canvas{width:min(100vw,100vh);height:min(100vw,100vh);border-radius:50%;object-fit:cover;transform:scaleX(-1);background:#222}
+  canvas{position:absolute;inset:0;margin:auto}
   .bar{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);display:flex;gap:4px;align-items:center;
        background:rgba(17,17,20,.92);padding:5px;border-radius:999px;box-shadow:0 6px 20px rgba(0,0,0,.35)}
   .bar[hidden]{display:none}
@@ -224,11 +233,11 @@ async function openBubble() {
     host.id = "reel-inline-bubble";
     host.style.cssText = "position:fixed;left:24px;bottom:24px;width:200px;height:200px;z-index:2147483647";
     const frame = document.createElement("div");
-    frame.style.cssText = "width:100%;height:100%";
+    frame.style.cssText = "position:relative;width:100%;height:100%";
     host.append(frame);
     document.body.append(host);
     const style = document.createElement("style");
-    style.textContent = `#reel-inline-bubble video{width:100%;height:100%;border-radius:50%;object-fit:cover;transform:scaleX(-1);background:#222;box-shadow:0 8px 30px rgba(0,0,0,.35)}#reel-inline-bubble .bar{display:none}`;
+    style.textContent = `#reel-inline-bubble video,#reel-inline-bubble canvas{width:100%;height:100%;border-radius:50%;object-fit:cover;transform:scaleX(-1);background:#222;box-shadow:0 8px 30px rgba(0,0,0,.35)}#reel-inline-bubble canvas{position:absolute;inset:0}#reel-inline-bubble .bar{display:none}`;
     host.append(style);
     const video = document.createElement("video");
     video.autoplay = true;
@@ -244,6 +253,7 @@ async function openBubble() {
 }
 
 function closeBubble() {
+  stopTouchups();
   if (pipWindow) {
     const w = pipWindow;
     pipWindow = null;
@@ -254,6 +264,220 @@ function closeBubble() {
     inlineBubble = null;
   }
   s.bubble = "none";
+}
+
+// ---------- camera touch-ups ----------
+//
+// "Blur my background" and "Fix my lighting" run on this computer, on the camera bubble, so
+// they're recorded with the screen. Blur uses MediaPipe's selfie segmentation (served from our
+// own server, loaded only when someone turns blur on). Lighting is a gentle automatic
+// brightness lift. The drawing loop runs on the bubble's own window, which stays visible while
+// you present another tab, so it keeps going when this page is in the background.
+
+const TOUCH_KEY = "gls.touchups";
+const MEDIAPIPE = "/assets/vendor/mediapipe";
+const touch = { blur: false, light: false, note: null };
+let segmenter = null;
+let segmenterLoading = null;
+let fx = null; // the running effects loop and its canvases
+
+function loadTouchPrefs() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(TOUCH_KEY) || "{}");
+    touch.blur = saved.blur === true;
+    touch.light = saved.light === true;
+  } catch (_) {}
+}
+
+function saveTouchPrefs() {
+  try {
+    localStorage.setItem(TOUCH_KEY, JSON.stringify({ blur: touch.blur, light: touch.light }));
+  } catch (_) {}
+}
+
+/** Turns "blur" or "light" on or off, remembered in this browser. */
+export async function setTouchup(name, on) {
+  if (name !== "blur" && name !== "light") return;
+  touch[name] = !!on;
+  if (name === "blur") touch.note = null;
+  saveTouchPrefs();
+  emit();
+  await syncTouchups();
+}
+
+async function loadSegmenter() {
+  if (segmenter) return segmenter;
+  if (!segmenterLoading) {
+    segmenterLoading = (async () => {
+      const vision = await import(`${MEDIAPIPE}/vision_bundle.mjs`);
+      const files = await vision.FilesetResolver.forVisionTasks(`${MEDIAPIPE}/wasm`);
+      segmenter = await vision.ImageSegmenter.createFromOptions(files, {
+        baseOptions: { modelAssetPath: `${MEDIAPIPE}/selfie_segmenter.tflite`, delegate: "CPU" },
+        runningMode: "VIDEO",
+        outputCategoryMask: false,
+        outputConfidenceMasks: true,
+      });
+      return segmenter;
+    })().catch((e) => {
+      segmenterLoading = null;
+      throw e;
+    });
+  }
+  return segmenterLoading;
+}
+
+function stopTouchups() {
+  if (!fx) return;
+  fx.stopped = true;
+  if (fx.raf) fx.win.cancelAnimationFrame(fx.raf);
+  fx.canvas.remove();
+  fx = null;
+}
+
+async function syncTouchups() {
+  const doc = bubbleDoc();
+  const video = doc?.getElementById("reel-cam");
+  if (!s.cameraOn || !video || (!touch.blur && !touch.light)) {
+    stopTouchups();
+    return;
+  }
+  if (touch.blur && !segmenter) {
+    touch.note = "Getting background blur ready…";
+    emit();
+    try {
+      await loadSegmenter();
+      touch.note = null;
+    } catch (e) {
+      console.warn("Background blur unavailable", e);
+      touch.blur = false;
+      touch.note = "Background blur isn't available on this computer.";
+    }
+    emit();
+    return syncTouchups(); // the camera may have changed while loading
+  }
+  if (fx && fx.video === video) return;
+  stopTouchups();
+  startTouchups(doc, video);
+}
+
+function startTouchups(doc, video) {
+  const win = doc.defaultView;
+  const canvas = doc.createElement("canvas");
+  canvas.id = "reel-fx";
+  video.after(canvas);
+  const make = (d, w, h) => {
+    const c = d.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    return c;
+  };
+  // Small canvases for the model input and the light meter live in this page.
+  const seg = make(document, 256, 144);
+  const meter = make(document, 32, 18);
+  const state = {
+    win, video, canvas, stopped: false, raf: 0,
+    out: canvas.getContext("2d"),
+    person: make(doc, 2, 2),
+    mask: make(doc, 2, 2),
+    seg, segCtx: seg.getContext("2d"),
+    meterCtx: meter.getContext("2d", { willReadFrequently: true }),
+    maskData: null, gain: 1, frame: 0, lastTs: 0, slow: false, failures: 0,
+  };
+  fx = state;
+  const step = () => {
+    if (state.stopped) return;
+    try {
+      drawTouchups(state);
+      state.failures = 0;
+    } catch (e) {
+      if (++state.failures > 30) {
+        console.warn("Camera touch-ups stopped", e);
+        touch.blur = false;
+        touch.note = "Background blur stopped working, so it's off.";
+        emit();
+        stopTouchups();
+        return;
+      }
+    }
+    state.raf = win.requestAnimationFrame(step);
+  };
+  state.raf = win.requestAnimationFrame(step);
+}
+
+function drawTouchups(st) {
+  const v = st.video;
+  const vw = v.videoWidth;
+  const vh = v.videoHeight;
+  if (!vw || !vh) return;
+  const w = Math.min(vw, 640);
+  const h = Math.round((w * vh) / vw);
+  if (st.canvas.width !== w || st.canvas.height !== h) {
+    st.canvas.width = st.person.width = w;
+    st.canvas.height = st.person.height = h;
+  }
+  st.frame++;
+
+  // Lighting: measure the picture a few times a second and lift dark faces smoothly.
+  let filter = "none";
+  if (touch.light) {
+    if (st.frame % 8 === 1) {
+      st.meterCtx.drawImage(v, 0, 0, 32, 18);
+      const px = st.meterCtx.getImageData(0, 0, 32, 18).data;
+      let sum = 0;
+      for (let i = 0; i < px.length; i += 4) sum += 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2];
+      const mean = sum / (px.length / 4) / 255;
+      const want = Math.min(1.8, Math.max(1, 0.48 / Math.max(mean, 0.05)));
+      st.gain += (want - st.gain) * 0.3;
+    }
+    filter = `brightness(${st.gain.toFixed(3)}) contrast(1.05) saturate(1.06)`;
+  }
+
+  const out = st.out;
+  if (!touch.blur || !segmenter) {
+    out.filter = filter;
+    out.drawImage(v, 0, 0, w, h);
+    return;
+  }
+
+  // Blur: find the person, then draw a blurred background with the sharp person on top.
+  // On slow computers the mask is refreshed every other frame.
+  if (!st.slow || st.frame % 2 === 0 || !st.maskData) {
+    const t0 = performance.now();
+    st.segCtx.drawImage(v, 0, 0, st.seg.width, st.seg.height);
+    const ts = Math.max(st.lastTs + 1, performance.now());
+    st.lastTs = ts;
+    const result = segmenter.segmentForVideo(st.seg, ts);
+    const m = result.confidenceMasks?.[0];
+    if (m) {
+      const conf = m.getAsFloat32Array();
+      if (!st.maskData || st.maskData.width !== m.width || st.maskData.height !== m.height) {
+        st.mask.width = m.width;
+        st.mask.height = m.height;
+        st.maskData = new ImageData(m.width, m.height);
+      }
+      const a = st.maskData.data;
+      for (let i = 0; i < conf.length; i++) a[i * 4 + 3] = conf[i] * 255;
+      st.mask.getContext("2d").putImageData(st.maskData, 0, 0);
+    }
+    result.close?.();
+    st.slow = performance.now() - t0 > 18;
+  }
+
+  const p = st.person.getContext("2d");
+  p.globalCompositeOperation = "copy";
+  p.filter = filter;
+  p.drawImage(v, 0, 0, w, h);
+  p.globalCompositeOperation = "destination-in";
+  p.filter = "blur(2px)";
+  p.drawImage(st.mask, 0, 0, w, h);
+  p.globalCompositeOperation = "source-over";
+  p.filter = "none";
+
+  out.filter = `${filter === "none" ? "" : filter + " "}blur(${Math.round(w / 40)}px)`;
+  const pad = Math.round(w / 20); // keeps the blurred edges from fading to black
+  out.drawImage(v, -pad, -pad, w + pad * 2, h + pad * 2);
+  out.filter = "none";
+  out.drawImage(st.person, 0, 0);
 }
 
 export async function setCamera(on, deviceId) {
@@ -272,8 +496,8 @@ export async function setCamera(on, deviceId) {
     cameraStream = await navigator.mediaDevices.getUserMedia({
       video: {
         deviceId: s.cameraId ? { exact: s.cameraId } : undefined,
-        width: { ideal: 640 },
-        height: { ideal: 640 },
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
         frameRate: { ideal: 30 },
       },
       audio: false,
@@ -281,6 +505,7 @@ export async function setCamera(on, deviceId) {
     videoEl.srcObject = cameraStream;
     await videoEl.play().catch(() => {});
     s.cameraOn = true;
+    syncTouchups();
     s.message = s.bubble === "pip" ? null : "Your browser can't float the camera bubble over other apps. Record this tab or your whole screen to include it.";
     await refreshDevices();
   } catch (e) {
@@ -363,7 +588,7 @@ export async function startRecording(title) {
 
   try {
     displayStream = await navigator.mediaDevices.getDisplayMedia({
-      video: { displaySurface: "monitor", frameRate: { ideal: 30, max: 30 }, width: { max: 1920 }, height: { max: 1080 } },
+      video: { displaySurface: "monitor", frameRate: { ideal: 30, max: 30 }, width: { max: 2560 }, height: { max: 1440 } },
       audio: true,
       systemAudio: "include",
       selfBrowserSurface: "exclude",
@@ -381,6 +606,8 @@ export async function startRecording(title) {
   if (s.micOn && !micStream) await setMicrophone(true, s.micId);
 
   const videoTrack = displayStream.getVideoTracks()[0];
+  // Tell the encoder to keep text sharp rather than motion smooth.
+  if ("contentHint" in videoTrack) videoTrack.contentHint = "detail";
   const surface = videoTrack.getSettings?.().displaySurface;
   if (s.cameraOn && s.bubble === "pip" && surface && surface !== "monitor") {
     s.message = "Heads up: the camera bubble is only recorded when you share your entire screen.";
@@ -421,7 +648,7 @@ export async function startRecording(title) {
   try {
     recorder = new MediaRecorder(stream, {
       mimeType: mime || undefined,
-      videoBitsPerSecond: VIDEO_BITS,
+      videoBitsPerSecond: videoBitsFor(videoTrack.getSettings?.().width, videoTrack.getSettings?.().height),
       audioBitsPerSecond: AUDIO_BITS,
       // Keyframe every chunk: lets MP4 recorders (Safari) flush on time; ignored where unsupported.
       videoKeyFrameIntervalDuration: CHUNK_MS,
@@ -806,6 +1033,7 @@ export function initRecorder() {
   emit();
   if (initialized) return;
   initialized = true;
+  loadTouchPrefs();
   refreshDevices();
   recoverPendingUploads();
   window.addEventListener("beforeunload", (e) => {

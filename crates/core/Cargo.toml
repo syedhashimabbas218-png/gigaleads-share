@@ -19,6 +19,13 @@ base64 = { workspace = true }
 jsonwebtoken = { workspace = true }
 reqwest = { workspace = true }
 libc = "0.2"
+# AI noise removal for "Clean sound" (DeepFilterNet 3, runs on the CPU; the model is built in).
+deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", tag = "v0.5.6", default-features = false, features = ["tract", "default-model"], optional = true }
+ndarray = { version = "0.15", optional = true }
+
+[features]
+default = ["denoise"]
+denoise = ["dep:deep_filter", "dep:ndarray"]
 
 [dev-dependencies]
 tempfile = "3"

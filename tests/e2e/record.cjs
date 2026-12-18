@@ -41,9 +41,12 @@ function watchErrors(page, bucket) {
   page.on('console', (m) => {
     // Failed network requests are expected here (404 checks, simulated outage); we want JS errors.
     if (/^Failed to load resource/.test(m.text())) return;
-    if (m.type() === 'error' || (m.type() === 'warning' && /hydrat/i.test(m.text()))) bucket.push(`[${m.type()}] ${m.text()}`);
+    // MediaPipe (background blur) prints its start-up notes on the error stream.
+    if (/^INFO: Created TensorFlow Lite/.test(m.text())) return;
+    const where = new URL(page.url()).pathname;
+    if (m.type() === 'error' || (m.type() === 'warning' && /hydrat/i.test(m.text()))) bucket.push(`[${m.type()} on ${where}] ${m.text().slice(0, 400)}`);
   });
-  page.on('pageerror', (e) => bucket.push(`[pageerror] ${e.message}`));
+  page.on('pageerror', (e) => bucket.push(`[pageerror on ${new URL(page.url()).pathname}] ${e.message}`));
 }
 
 async function ready(page) {
@@ -128,13 +131,26 @@ async function videoInfo(page) {
   await ready(page);
   await page.screenshot({ path: path.join(SHOTS, '01-record-setup.png') });
 
-  await page.getByRole('radio', { name: 'Screen + Cam' }).click();
+  await page.getByRole('radio', { name: 'Screen + camera' }).click();
   await page.waitForTimeout(1500);
   const bubble = await page.evaluate(() => (document.getElementById('reel-inline-bubble') ? 'inline' : 'pip-or-none'));
   check('camera bubble opens', true, bubble);
 
+  // Camera touch-ups: both run in the browser on the camera bubble and are remembered.
+  await page.getByLabel('Fix my lighting').check();
+  await page.getByLabel('Blur my background').check();
+  const fxReady = await page.waitForFunction(() => {
+    const d = window.documentPictureInPicture?.window?.document || document;
+    const c = d.getElementById('reel-fx');
+    return c && c.width > 0 && !document.querySelector('.touch-note[role=status]');
+  }, null, { timeout: 30000 }).then(() => true, () => false);
+  const fxNote = await page.locator('.touch-note[role=status]').innerText().catch(() => '');
+  check('background blur and lighting run on the camera bubble', fxReady, fxNote);
+  const saved = await page.evaluate(() => localStorage.getItem('gls.touchups'));
+  check('touch-up choices are remembered in this browser', saved === '{"blur":true,"light":true}', saved);
+
   await page.getByRole('button', { name: 'Start recording' }).click();
-  await page.locator('.live-label', { hasText: 'Recording' }).waitFor({ timeout: 15000 });
+  await page.locator('.live-status', { hasText: 'Recording' }).waitFor({ timeout: 15000 });
   check('countdown then recording', true);
   await page.waitForTimeout(5000);
   await page.screenshot({ path: path.join(SHOTS, '02-recording.png') });
@@ -142,12 +158,12 @@ async function videoInfo(page) {
   check('chunks upload while recording', /Saved as you go · [1-9]\d*s uploaded/.test(uploading), uploading);
 
   await page.getByRole('button', { name: 'Pause' }).click();
-  await page.locator('.live-label', { hasText: 'Paused' }).waitFor();
+  await page.locator('.live-status', { hasText: 'Paused' }).waitFor();
   await page.waitForTimeout(2000);
   await page.getByRole('button', { name: 'Resume' }).click();
   await page.waitForTimeout(2000);
   const stopClicked = Date.now();
-  await page.getByRole('button', { name: 'Stop & get link' }).click();
+  await page.getByRole('button', { name: 'Stop recording' }).click();
   // Like Loom: stopping takes you straight to the video page.
   await page.waitForURL(/\/v\/[A-Za-z0-9]{12}\?new=1/, { timeout: 30000 });
   const linkMs = Date.now() - stopClicked;
@@ -157,6 +173,7 @@ async function videoInfo(page) {
   check('link copied to clipboard', /copied/i.test(toast), toast);
   const clip = await page.evaluate(() => navigator.clipboard.readText()).catch(() => '');
   check('clipboard holds the video link', clip === link, clip);
+  check('a fresh recording offers a trim before sharing', await page.locator('.edit-banner.fresh a', { hasText: 'Edit video' }).isVisible());
 
   // Rename on the video page.
   await page.locator('.title-input').fill('E2E demo recording');
@@ -268,18 +285,79 @@ async function videoInfo(page) {
   await page.locator('.rx-undo').getByRole('button', { name: 'Undo' }).click();
   await page.waitForFunction(() => !document.querySelector('[aria-label="React with 👍"] .rx-count'), null, { timeout: 5000 });
   check('undo a reaction', JSON.stringify(await reactionCounts(page)) === '{"🎉":1}', JSON.stringify(await reactionCounts(page)));
-  const marks = await page.locator('.tl-mark').evaluateAll((els) => els.map((e) => e.getAttribute('aria-label')));
+  const marks = await page.locator('.p-mark').evaluateAll((els) => els.map((e) => e.getAttribute('aria-label')));
   check('timeline marks the comment and the reaction', marks.length === 2 && marks.includes('Comment at 0:03') && marks.includes('Reaction at 0:04'), marks.join(', '));
-  await page.locator('.tl-mark', { has: page.locator('.tl-emoji') }).hover();
+  await page.locator('.p-mark:not(.is-comment)').hover();
   await page.waitForTimeout(200);
   await page.screenshot({ path: path.join(SHOTS, '04e-reactions.png') });
-  await page.locator('.tl-mark.is-comment').click();
+  await page.locator('.p-mark.is-comment').click();
   await page.waitForTimeout(400);
   const tMark = await page.evaluate(() => document.querySelector('video.player').currentTime);
   check('clicking a timeline mark jumps there', tMark >= 3.0 && tMark < 4.5, `t=${tMark.toFixed(2)}`);
   await page.evaluate(() => document.querySelector('video.player').pause());
   const ownViews = await page.locator('.views-btn').innerText();
   check("the owner's own plays don't count as views", /No views yet/.test(ownViews), ownViews);
+
+  // ---------- Edit before sharing ----------
+  // Trim 2 s off the start, split at 6 s and remove the rest; the comment (0:03) and the
+  // reaction (0:04) move 2 s earlier with the edit.
+  await page.getByRole('link', { name: 'Edit', exact: true }).click();
+  await page.waitForURL(/\/edit$/);
+  await page.waitForLoadState('networkidle');
+  await page.locator('.timeline-panel').scrollIntoViewIfNeeded();
+  const tl = await page.locator('.tl-canvas').boundingBox();
+  const base = await page.evaluate(() => {
+    const label = document.querySelector('.tl-handle.end').getAttribute('aria-label');
+    const [m, sec] = label.match(/at (\d+):(\d+)/).slice(1).map(Number);
+    return m * 60 + sec;
+  });
+  const fullMs = Number(await page.locator('.tl-canvas').getAttribute('data-duration-ms'));
+  const xAt = (ms) => tl.x + (tl.width * ms) / fullMs;
+  const h = await page.locator('.tl-handle.start').boundingBox();
+  await page.mouse.move(h.x + h.width / 2, h.y + h.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(xAt(1000), h.y + h.height / 2, { steps: 5 });
+  await page.mouse.move(xAt(2000), h.y + h.height / 2, { steps: 5 });
+  await page.mouse.up();
+  const items1 = await page.locator('.ed-item').allInnerTexts();
+  check('drag the start handle to trim', items1.length === 1 && /Trimmed the start/.test(items1[0]) && /0:00 – 0:0[12]/.test(items1[0]), items1.join(' | ').replace(/\n/g, ' '));
+  await page.getByRole('button', { name: 'Undo' }).click();
+  const afterUndo = await page.locator('.ed-item').count();
+  await page.getByRole('button', { name: 'Redo' }).click();
+  check('undo and redo', afterUndo === 0 && (await page.locator('.ed-item').count()) === 1);
+  const strip = await page.locator('.tl-strip').boundingBox();
+  await page.mouse.click(xAt(6000), strip.y + strip.height / 2);
+  await page.keyboard.press('s');
+  const selected = await page.locator('.tl-part.selected').count();
+  await page.keyboard.press('Backspace');
+  const items2 = await page.locator('.ed-item').allInnerTexts();
+  check('split at the playhead and remove the part after it', selected === 1 && items2.length === 2 && /Trimmed the end/.test(items2.join(' ')), items2.join(' | ').replace(/\n/g, ' '));
+  const edLen = await page.locator('.ed-time').innerText();
+  check('the editor shows the new length', /\/ 0:0[34]/.test(edLen), `${edLen} (was ${base}s)`);
+  await page.screenshot({ path: path.join(SHOTS, '04g-editor.png') });
+  await page.getByRole('button', { name: 'Save and copy link' }).click();
+  await page.waitForURL(link);
+  const savedToast = await page.locator('.toast').innerText({ timeout: 5000 }).catch(() => '');
+  check('save goes back to the video and copies the link', /Saved/.test(savedToast) && (await page.evaluate(() => navigator.clipboard.readText())) === link, savedToast);
+  const savingBanner = await page.locator('.edit-banner', { hasText: 'Saving your edits' }).isVisible().catch(() => false);
+  // The server remakes the video in the background; the page picks it up by itself.
+  const rendered = await page.waitForFunction(() => !document.querySelector('.edit-banner') && document.querySelector('.vh-meta .chip.accent'), null, { timeout: 120000 }).then(() => true, () => false);
+  check('the edited video is made in the background', rendered, `banner shown: ${savingBanner}`);
+  await page.reload();
+  const edited = await videoInfo(page);
+  check('the edited video is shorter', Math.abs(edited.duration - 4) < 0.8, JSON.stringify(edited));
+  await page.getByRole('tab', { name: /Comments/ }).click();
+  const movedChip = await page.locator('.comment', { hasText: 'Looks good' }).locator('.ts-chip').innerText();
+  const movedMarks = await page.locator('.p-mark').evaluateAll((els) => els.map((e) => e.getAttribute('aria-label')));
+  check('comments and reactions move with the edit', movedChip === '0:01' && movedMarks.includes('Reaction at 0:02'), `${movedChip}; ${movedMarks.join(', ')}`);
+  await page.goto(link + '/edit');
+  await page.waitForLoadState('networkidle');
+  const cleanNote = await page.locator('.switch-row', { hasText: 'Clean sound' }).innerText();
+  const waveBars = await page.locator('.tl-wave i').count();
+  check('clean sound ran and the editor shows the sound wave', /Background noise removed/.test(cleanNote) && waveBars > 10, `${cleanNote.replace(/\n/g, ' ')}; ${waveBars} bars`);
+  const keptEdits = await page.locator('.ed-item').count();
+  check('the editor reopens with the saved edits', keptEdits === 2, `${keptEdits} edits`);
+  await page.screenshot({ path: path.join(SHOTS, '04h-editor-saved.png') });
 
   // ---------- 3. Library ----------
   await page.goto(APP + '/');
@@ -311,7 +389,7 @@ async function videoInfo(page) {
   const res = await pub.goto(publicUrl);
   const pubInfo = await videoInfo(pub);
   const og = await pub.locator('meta[property="og:image"]').getAttribute('content');
-  check('outsider can watch public link', res.status() === 200 && pubInfo.duration > 5, `status ${res.status()}, og:image ${og}`);
+  check('outsider can watch public link', res.status() === 200 && pubInfo.duration > 3, `status ${res.status()}, og:image ${og}`);
   if (process.env.EXPECT_AI) {
     await pub.locator('.ai-summary').waitFor({ timeout: 10000 });
     check('outsiders see the AI overview', true);
@@ -402,11 +480,12 @@ async function videoInfo(page) {
     await hit.waitFor({ timeout: 5000 });
     const hitText = await hit.innerText();
     await hit.click();
-    await page.waitForURL(/\?t=4/);
+    // Spoken at about 0:04 in the recording; 2 s were trimmed from the start.
+    await page.waitForURL(/\?t=2/);
     await page.locator('video.player').waitFor();
     await page.waitForTimeout(800);
     const tHit = await page.evaluate(() => document.querySelector('video.player').currentTime);
-    check('transcript search jumps to the moment', /Friday/.test(hitText) && tHit >= 3.9 && tHit < 5.5, `${hitText.replace(/\s+/g, ' ')} → t=${tHit.toFixed(2)}`);
+    check('transcript search jumps to the moment in the edited video', /Friday/.test(hitText) && tHit >= 1.9 && tHit < 3.5, `${hitText.replace(/\s+/g, ' ')} → t=${tHit.toFixed(2)}`);
   }
 
   // ---------- 5. Crash recovery ----------
@@ -416,7 +495,7 @@ async function videoInfo(page) {
   await ready(rec);
   await rec.route('**/api/app/videos/*/chunks/*', (route) => route.abort('internetdisconnected'));
   await rec.getByRole('button', { name: 'Start recording' }).click();
-  await rec.locator('.live-label', { hasText: 'Recording' }).waitFor({ timeout: 15000 });
+  await rec.locator('.live-status', { hasText: 'Recording' }).waitFor({ timeout: 15000 });
   await rec.waitForTimeout(7000);
   const offline = await rec.locator('.upload-line').innerText();
   check('shows offline state', /Connection lost/.test(offline), offline);
@@ -437,6 +516,8 @@ async function videoInfo(page) {
 
   if (GOOGLE) {
     await again.goto(`${APP}/`);
+    await again.waitForLoadState('networkidle');
+    await again.locator('.account-btn').click();
     await again.getByRole('link', { name: 'Sign out' }).click();
     await again.waitForURL(/\/auth\/login/);
     await again.goto(`${APP}/`);

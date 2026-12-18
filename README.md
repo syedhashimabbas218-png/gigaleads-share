@@ -62,6 +62,28 @@ so when you share your **entire screen** it's in the recording, with no canvas c
 WebM is used because Chrome's MP4 recorder doesn't deliver chunks on schedule (it holds the video
 until stop unless a keyframe interval is forced), which would break uploading while recording.
 
+### Recording quality
+- **Automatic**: the screen is captured at its own resolution up to 1440p, 30 fps, with a bitrate that
+  follows the size (3 to 8 Mbps) and the "detail" content hint so text stays sharp. The camera is
+  captured at 720p. The MP4 viewers watch is encoded at CRF 22 (`TRANSCODE_CRF`) and keeps 1440p.
+- **Clean sound**: after upload, the server removes background noise with DeepFilterNet 3 (open source,
+  MIT/Apache-2.0, built into the server from source; `crates/core/src/denoise.rs`), then evens out the
+  volume with FFmpeg's `loudnorm`. It runs on the CPU, several times faster than real time. The original
+  sound is kept, and the editor has a switch to go back to it.
+- **Camera touch-ups** (off by default, remembered per browser): "Blur my background" uses MediaPipe's
+  selfie segmentation and "Fix my lighting" lifts a dark face. Both run on the camera bubble in the
+  browser, so they're in the recording. MediaPipe (Apache-2.0) is served from our own server:
+  `deploy/fetch-vendor.sh` downloads pinned, hash-checked files into `public/assets/vendor/`, and the
+  release build runs it. Blur loads about 10 MB the first time someone turns it on.
+
+### Editing before sharing
+The owner can open **Edit** on a video (`/v/<id>/edit`) to trim the start and end, split at the playhead
+and remove a part, remove long pauses found from the transcript, and switch clean sound on or off, with
+undo and redo. Nothing is cut from the original: the edits are saved as a list of removed ranges
+(`video_media` table, `migrations/0006_edits_clean_sound.sql`) and a background job makes the edited MP4
+with FFmpeg. The link stays the same. Comments and reactions move with the edits, and the transcript,
+captions, chapters and search follow the edited timeline. Old files are removed an hour later.
+
 ### AI overview
 After a recording is finalized, the AI lane runs two background jobs:
 1. **transcribe**: FFmpeg extracts the audio as mono 16 kHz MP3. It goes to **Deepgram Nova-3** in one
@@ -127,7 +149,8 @@ the transcript or download it as `.txt` or `.srt` subtitles.
 | `crates/server` | axum binary: path/host routing, auth guard, login pages, upload API, media serving |
 | `migrations/` | SQLite schema |
 | `extension/` | Chrome extension (launcher), see `extension/README.md` |
-| `deploy/` | VPS install script, systemd units, Caddyfile, backup script, release build |
+| `deploy/` | VPS install script, systemd units, Caddyfile, backup script, release build, `fetch-vendor.sh` |
+| `public/assets/fonts/` | Inter, Space Grotesk and JetBrains Mono (SIL Open Font License, texts alongside) |
 | `.github/workflows/` | CI (tests), Deploy (build + install on the VPS), Live AI check |
 | `tests/e2e/` | Playwright tests that record through the real UI |
 
@@ -176,6 +199,10 @@ following:
 - With `LOGIN=google`: signed-out visitors land on the login page, non-company accounts are refused,
   the API needs a session, cross-site writes are blocked, and sign-out ends the session. A second
   teammate watches and reacts on the team page and on the public link, and is listed once, by name.
+- Background blur and lighting run on the camera bubble and are remembered.
+- The editor trims, splits and removes a part, with undo and redo. After saving, the edited video is
+  made in the background, is shorter, and comments and reactions move with it. Clean sound runs and
+  the editor shows the sound wave.
 - Crash recovery finishes an interrupted upload.
 - No JavaScript or hydration errors are logged.
 
@@ -280,13 +307,15 @@ Also done:
 - Comments, including optional guest comments on public links.
 - View counts, who watched (for the owner), and emoji reactions with a timeline of reactions and comments.
 - Transcript search and downloads.
+- A redesign of every screen (top navigation, home with "not watched yet" and activity, custom player
+  with chapters and markers, recorder, editor, sign-in).
+- Editing before sharing, clean sound on every video, and camera touch-ups.
 
 The AI features were tested against strict mock APIs, and the Live AI check workflow confirmed the real
 Deepgram and Anthropic keys work.
 
 Next:
 - Removing filler words automatically (Whisper already returns word timings).
-- Trimming.
 - Emails to the owner when an outside viewer watches or comments (Workspace SMTP relay).
 
 Known limits:

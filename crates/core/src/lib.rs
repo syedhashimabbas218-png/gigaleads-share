@@ -4,10 +4,13 @@
 pub mod ai;
 pub mod auth;
 pub mod config;
+pub mod denoise;
+pub mod edits;
 pub mod db;
 pub mod google;
 pub mod ids;
 pub mod jobs;
+pub mod media;
 pub mod models;
 pub mod sessions;
 pub mod signing;

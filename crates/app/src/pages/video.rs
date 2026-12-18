@@ -10,38 +10,92 @@ use super::{
     err_text,
     overview::{poll_overview, OverviewTab, PlayerClock, TranscriptTab},
     shell::AppShell,
-    Player,
+    Player, PlayerChapters, PlayerMarks,
 };
 use crate::{
     api::{
-        delete_video, get_overview, get_video, list_comments, regenerate_overview, rename_video, rotate_link,
+        delete_video, edits_saving, get_overview, get_video, list_comments, regenerate_overview, rename_video, rotate_link,
         set_public_comments, set_visibility, VideoDetail,
     },
     format,
     ui::{copy_with_toast, use_toasts, visibility_label, Avatar, Confirm, Icon, Menu, Modal, VisibilityChip},
 };
 
+/// Checks every few seconds whether saved edits are done, then reloads the video once.
+fn wait_for_edits(id: String, alive: RwSignal<()>, done: impl Fn() + Copy + 'static) {
+    set_timeout(
+        move || {
+            if alive.is_disposed() {
+                return;
+            }
+            spawn_local(async move {
+                let saving = edits_saving(id.clone()).await.unwrap_or(false);
+                if alive.is_disposed() {
+                    return;
+                }
+                if saving {
+                    wait_for_edits(id, alive, done);
+                } else {
+                    done();
+                }
+            });
+        },
+        Duration::from_secs(3),
+    );
+}
+
 #[component]
 pub fn VideoPage() -> impl IntoView {
     let params = use_params_map();
     let id = Memo::new(move |_| params.read().get("id").unwrap_or_default());
     let detail = Resource::new(move || id.get(), get_video);
+    // Owned by the page, not the view below it: the view is rebuilt when the video changes
+    // (say, saved edits are done), and the tabs may still be loading these at that moment.
+    provide_context(PlayerClock(RwSignal::new(0.0)));
+    provide_context(PlayerMarks(RwSignal::new(vec![])));
+    let ov = Resource::new(move || id.get(), get_overview);
+    poll_overview(ov);
+    provide_context(PlayerChapters(Signal::derive(move || ov.get().and_then(Result::ok).map(|o| o.chapters).unwrap_or_default())));
+    let thread = Resource::new(move || id.get(), list_comments);
+    let toasts = use_toasts();
 
-    // Poll until the first playable file exists (a second or two after "stop").
+    // Poll until the first playable file exists (a second or two after "stop"), and while saved
+    // edits are being made into the video. Edits move comments and transcript times, so those
+    // reload too.
     Effect::new(move |_| {
         if let Some(Ok(d)) = detail.get() {
             if d.playback_url.is_none() && d.status != "failed" {
-                set_timeout(move || detail.refetch(), Duration::from_secs(2));
+                super::after(Duration::from_secs(2), move || {
+                    detail.refetch();
+                    ov.refetch();
+                });
+            } else if d.saving_edits {
+                // Owned by this effect run, so the polling stops if the page closes.
+                wait_for_edits(d.id.clone(), RwSignal::new(()), move || {
+                    detail.refetch();
+                    ov.refetch();
+                    thread.refetch();
+                });
             }
         }
     });
+    let query = use_query_map();
+
+    // Arriving straight from the recorder.
+    Effect::new(move |_| {
+        let q = query.read_untracked();
+        if q.get("new").is_some() {
+            toasts.show(if q.get("copied").is_some() { "Video ready. Link copied to clipboard" } else { "Your video is ready" });
+        }
+    });
+
 
     view! {
         <AppShell>
-            <Transition fallback=|| view! { <div class="video-layout"><div class="video-main"><div class="player placeholder shimmer"></div></div></div> }>
+            <Transition fallback=|| view! { <div class="video-layout"><div class="video-main"><div class="pframe placeholder shimmer"></div></div></div> }>
                 {move || Suspend::new(async move {
                     match detail.await {
-                        Ok(d) => view! { <VideoView d/> }.into_any(),
+                        Ok(d) => view! { <VideoView d ov thread/> }.into_any(),
                         Err(e) => view! {
                             <Title text="Not found"/>
                             <div class="empty">
@@ -60,7 +114,11 @@ pub fn VideoPage() -> impl IntoView {
 }
 
 #[component]
-fn VideoView(d: VideoDetail) -> impl IntoView {
+fn VideoView(
+    d: VideoDetail,
+    ov: Resource<Result<crate::api::AiOverview, ServerFnError>>,
+    thread: Resource<Result<crate::api::CommentThread, ServerFnError>>,
+) -> impl IntoView {
     let toasts = use_toasts();
     let navigate = use_navigate();
     let query = use_query_map();
@@ -81,18 +139,20 @@ fn VideoView(d: VideoDetail) -> impl IntoView {
     let delete_open = RwSignal::new(false);
     let reset_open = RwSignal::new(false);
 
-    provide_context(PlayerClock(RwSignal::new(0.0)));
-    let ov = Resource::new(move || id.get_value(), get_overview);
-    poll_overview(ov);
-    let thread = Resource::new(move || id.get_value(), list_comments);
-
-    // Arriving straight from the recorder.
-    Effect::new(move |_| {
-        let q = query.read_untracked();
-        if q.get("new").is_some() {
-            toasts.show(if q.get("copied").is_some() { "Video ready. Link copied to clipboard" } else { "Your video is ready" });
-        }
+    let on_comment = Callback::new(move |_| {
+        thread.refetch();
+        tab.set("comments");
+        set_timeout(
+            move || {
+                if let Ok(Some(el)) = document().query_selector(".composer textarea") {
+                    let el: web_sys::HtmlElement = wasm_bindgen::JsCast::unchecked_into(el);
+                    let _ = el.focus();
+                }
+            },
+            Duration::from_millis(60),
+        );
     });
+
     // `?t=42` (search results, shared moments): start there via a media fragment (`#t=42`).
     let start_at = query.read_untracked().get("t").and_then(|t| t.parse::<f64>().ok()).filter(|t| *t > 0.0);
     let playback_src = d.playback_url.clone().map(|u| match start_at {
@@ -203,6 +263,10 @@ fn VideoView(d: VideoDetail) -> impl IntoView {
 
     let owner = if is_mine { "You".to_string() } else { d.owner_name.clone() };
     let when = format::relative(d.created_at, d.now_ms);
+    let length = format::duration(d.duration_ms);
+    let edit_href = format!("/v/{}/edit", d.id);
+    // Straight from the recorder: offer a trim before the link goes out.
+    let fresh = is_mine && query.read_untracked().get("new").is_some() && d.removed_ms == 0 && !d.saving_edits;
     let details = StoredValue::new(d.clone());
 
     let tab_button = move |key: &'static str, label: &'static str| {
@@ -217,7 +281,6 @@ fn VideoView(d: VideoDetail) -> impl IntoView {
                     tab.set(key);
                 }
             >
-                {(key == "overview").then(|| view! { <Icon name="sparkles" size=14/> })}
                 {label}
                 {(key == "comments").then(|| view! {
                     <Show when=move || { comment_count.get() > 0 }>
@@ -229,10 +292,10 @@ fn VideoView(d: VideoDetail) -> impl IntoView {
     };
 
     view! {
-        <Title text=move || saved_title.get()/>
+        <Title text=move || saved_title.try_get().unwrap_or_default()/>
         <div class="video-layout">
             <section class="video-main">
-                <a class="back" href="/"><Icon name="chevron-left" size=16/>"Library"</a>
+                <a class="back" href="/"><Icon name="chevron-left" size=16/>"Home"</a>
                 <div class="video-header">
                     <div class="vh-text">
                         {if is_mine {
@@ -265,17 +328,26 @@ fn VideoView(d: VideoDetail) -> impl IntoView {
                             <span class="strong">{owner}</span>
                             <span class="sep">"·"</span>
                             <span>{when}</span>
-                            <ViewCount video_id=d.id.clone() count=d.view_count is_mine/>
+                            {(!length.is_empty()).then(|| view! { <span class="sep">"·"</span><span class="mono">{length.clone()}</span> })}
+                            {(!is_mine).then(|| view! { <ViewCount video_id=d.id.clone() count=d.view_count is_mine/> })}
                             <VisibilityChip visibility=visibility/>
+                            {(d.removed_ms > 0).then(|| view! { <span class="chip accent"><Icon name="scissors" size=12/>"Edited"</span> })}
                         </div>
                     </div>
                     <div class="vh-actions">
-                        <button class="btn" on:click=move |_| share_open.set(true)>
-                            <Icon name="share" size=16/>
+                        {is_mine.then(|| view! { <ViewCount video_id=d.id.clone() count=d.view_count is_mine/> })}
+                        <button class="btn primary" on:click=move |_| share_open.set(true)>
+                            <Icon name="share" size=18/>
                             "Share"
                         </button>
-                        <button class="btn primary" on:click=copy_main>
-                            <Icon name="link" size=16/>
+                        {is_mine.then(|| view! {
+                            <a class="btn" href=edit_href.clone()>
+                                <Icon name="scissors" size=18/>
+                                "Edit"
+                            </a>
+                        })}
+                        <button class="btn hide-sm" on:click=copy_main>
+                            <Icon name="link" size=18/>
                             "Copy link"
                         </button>
                         <Menu open=menu_open>
@@ -294,28 +366,50 @@ fn VideoView(d: VideoDetail) -> impl IntoView {
                         </Menu>
                     </div>
                 </div>
-                <div class="player-wrap">
-                    <Player
-                        src=playback_src
-                        poster=d.thumbnail_url.clone()
-                        status=d.status.clone()
-                        captions=d.captions_url.clone()
-                        captions_lang=d.captions_lang.clone()
-                        on_watch=(!is_mine).then(|| Engage::Team { video_id: d.id.clone() }.view_reporter())
-                    />
-                </div>
+                {fresh.then(|| {
+                    let href = edit_href.clone();
+                    view! {
+                        <div class="edit-banner fresh" role="status">
+                            <Icon name="scissors" size=16/>
+                            <span>"Your link is ready. Want to trim it before you send it?"</span>
+                            <a class="btn small" href=href>"Edit video"</a>
+                        </div>
+                    }
+                })}
+                {d.saving_edits.then(|| view! {
+                    <div class="edit-banner" role="status">
+                        <div class="spinner"></div>
+                        <span>"Saving your edits into the video. The link already works; it shows the edited version in a minute."</span>
+                    </div>
+                })}
+                {d.edit_error.clone().map(|e| view! {
+                    <div class="edit-banner error" role="alert">
+                        <Icon name="alert" size=16/>
+                        <span>{e}</span>
+                    </div>
+                })}
+                <Player
+                    src=playback_src
+                    poster=d.thumbnail_url.clone()
+                    status=d.status.clone()
+                    captions=d.captions_url.clone()
+                    captions_lang=d.captions_lang.clone()
+                    duration_ms=d.duration_ms
+                    on_watch=(!is_mine).then(|| Engage::Team { video_id: d.id.clone() }.view_reporter())
+                />
                 {(d.playback_url.is_some()).then(|| view! {
                     <Engagement
                         engage=Engage::Team { video_id: d.id.clone() }
                         duration_ms=d.duration_ms
                         comments=Signal::derive(move || thread.get().and_then(Result::ok).map(|t| t.comments).unwrap_or_default())
+                        on_comment=Some(on_comment)
                     />
                 })}
             </section>
 
             <aside class="video-aside">
                 <div class="tabs" role="tablist">
-                    {tab_button("overview", "Overview")}
+                    {tab_button("overview", "Summary")}
                     {tab_button("transcript", "Transcript")}
                     {tab_button("comments", "Comments")}
                     {tab_button("details", "Details")}

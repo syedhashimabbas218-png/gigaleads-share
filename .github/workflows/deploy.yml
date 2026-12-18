@@ -165,7 +165,7 @@ jobs:
             put ALERT_WEBHOOK_URL "$ALERT_WEBHOOK_URL"
             put MEDIA_URL_TTL_SECS 21600
             put TRANSCODE_PRESET veryfast
-            put TRANSCODE_CRF 28
+            put TRANSCODE_CRF 22
             put LEPTOS_SITE_ROOT /opt/reel/site
             put LEPTOS_SITE_PKG_DIR pkg
             put LEPTOS_SITE_ADDR 127.0.0.1:3000

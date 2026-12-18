@@ -10,7 +10,7 @@ use super::{
     comments::{CommentTarget, CommentsTab},
     engage::{Engage, Engagement},
     overview::{poll_overview, OverviewTab, PlayerClock, TranscriptTab},
-    Player,
+    Player, PlayerChapters, PlayerMarks,
 };
 use crate::{
     api::{public_comments, public_overview, public_video, SharedVideo},
@@ -23,11 +23,21 @@ pub fn SharePage() -> impl IntoView {
     let params = use_params_map();
     let token = Memo::new(move |_| params.read().get("token").unwrap_or_default());
     let video = Resource::new(move || token.get(), public_video);
+    // Owned by the page so they survive the view below being rebuilt while they load.
+    provide_context(PlayerClock(RwSignal::new(0.0)));
+    provide_context(PlayerMarks(RwSignal::new(vec![])));
+    let ov = Resource::new(move || token.get(), public_overview);
+    poll_overview(ov);
+    provide_context(PlayerChapters(Signal::derive(move || ov.get().and_then(Result::ok).map(|o| o.chapters).unwrap_or_default())));
+    let thread = Resource::new(move || token.get(), public_comments);
 
     Effect::new(move |_| {
         if let Some(Ok(Some(v))) = video.get() {
             if v.playback_url.is_none() && v.status != "failed" {
-                set_timeout(move || video.refetch(), Duration::from_secs(2));
+                super::after(Duration::from_secs(2), move || {
+                    video.refetch();
+                    ov.refetch();
+                });
             }
         }
     });
@@ -36,12 +46,12 @@ pub fn SharePage() -> impl IntoView {
         <Meta name="robots" content="noindex, nofollow"/>
         <Meta name="referrer" content="no-referrer"/>
         <div class="public-page">
-            <header class="public-top"><Logo/></header>
+            <header class="public-top"><div class="public-top-in"><Logo/></div></header>
             <main class="public-main">
                 <Transition fallback=|| ()>
                     {move || Suspend::new(async move {
                         match video.await {
-                            Ok(Some(v)) => view! { <PublicView v/> }.into_any(),
+                            Ok(Some(v)) => view! { <PublicView v ov thread/> }.into_any(),
                             _ => view! {
                                 <Title text="Video not found"/>
                                 <div class="empty">
@@ -61,7 +71,11 @@ pub fn SharePage() -> impl IntoView {
 }
 
 #[component]
-fn PublicView(v: SharedVideo) -> impl IntoView {
+fn PublicView(
+    v: SharedVideo,
+    ov: Resource<Result<crate::api::AiOverview, ServerFnError>>,
+    thread: Resource<Result<crate::api::CommentThread, ServerFnError>>,
+) -> impl IntoView {
     let toasts = use_toasts();
     let duration = format::duration(v.duration_ms);
     let description = if duration.is_empty() {
@@ -71,13 +85,9 @@ fn PublicView(v: SharedVideo) -> impl IntoView {
     };
     let page_url = StoredValue::new(v.page_url.clone());
     let token = StoredValue::new(v.page_url.rsplit('/').next().unwrap_or_default().to_string());
-    provide_context(PlayerClock(RwSignal::new(0.0)));
-    let ov = Resource::new(move || token.get_value(), public_overview);
-    poll_overview(ov);
     let tab = RwSignal::new("overview");
     let allow_comments = v.public_comments;
     let comment_count = RwSignal::new(v.comment_count);
-    let thread = Resource::new(move || token.get_value(), public_comments);
     let file_stem = v.title.clone();
     view! {
         <Title text=v.title.clone()/>
@@ -104,38 +114,37 @@ fn PublicView(v: SharedVideo) -> impl IntoView {
                     <span>{format::relative(v.created_at, v.now_ms)}</span>
                     {(!duration.is_empty()).then(|| view! {
                         <span class="sep">"·"</span>
-                        <span>{duration.clone()}</span>
+                        <span class="mono">{duration.clone()}</span>
                     })}
                 </div>
             </div>
             <button class="btn" on:click=move |_| copy_with_toast(page_url.get_value(), toasts, "Link copied")>
-                <Icon name="link" size=16/>
+                <Icon name="link" size=18/>
                 "Copy link"
             </button>
         </div>
-        <div class="player-wrap">
-            <Player
-                src=v.playback_url.clone()
-                poster=v.poster_url.clone()
-                status=v.status.clone()
-                captions=v.captions_url.clone()
-                captions_lang=v.captions_lang.clone()
-                on_watch=Some(Engage::Public { token: token.get_value() }.view_reporter())
-            />
-        </div>
+        <Player
+            src=v.playback_url.clone()
+            poster=v.poster_url.clone()
+            status=v.status.clone()
+            captions=v.captions_url.clone()
+            captions_lang=v.captions_lang.clone()
+            duration_ms=v.duration_ms
+            on_watch=Some(Engage::Public { token: token.get_value() }.view_reporter())
+        />
         {(v.playback_url.is_some()).then(|| view! {
             <Engagement
                 engage=Engage::Public { token: token.get_value() }
                 duration_ms=v.duration_ms
                 comments=Signal::derive(move || thread.get().and_then(Result::ok).map(|t| t.comments).unwrap_or_default())
+                on_comment=allow_comments.then(|| Callback::new(move |_| { thread.refetch(); tab.set("comments") }))
             />
         })}
         </div>
         <aside class="video-aside public-aside">
             <div class="tabs" role="tablist">
                 <button role="tab" class:active=move || tab.get() == "overview" on:click=move |_| tab.set("overview")>
-                    <Icon name="sparkles" size=14/>
-                    "Overview"
+                    "Summary"
                 </button>
                 <button role="tab" class:active=move || tab.get() == "transcript" on:click=move |_| tab.set("transcript")>
                     "Transcript"

@@ -36,6 +36,22 @@ pub struct VideoCard {
     pub duration_ms: Option<i64>,
     pub created_at: i64,
     pub thumbnail_url: Option<String>,
+    /// A teammate's video you haven't watched yet.
+    pub is_new: bool,
+}
+
+/// Something that happened on one of your videos, for the Home page.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActivityItem {
+    /// comment | reaction | view
+    pub kind: String,
+    pub video_id: String,
+    pub video_title: String,
+    pub who: String,
+    pub is_guest: bool,
+    pub text: Option<String>,
+    pub timestamp_ms: Option<i64>,
+    pub at: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -67,6 +83,36 @@ pub struct VideoDetail {
     /// Only when visibility is "public".
     pub public_url: Option<String>,
     pub error: Option<String>,
+    /// The owner's saved edits are being made into the video.
+    pub saving_edits: bool,
+    /// Making the edits failed (owner only).
+    pub edit_error: Option<String>,
+    /// Shortened from this many ms by edits (0 when not edited).
+    pub removed_ms: i64,
+}
+
+/// Everything the editor needs. Times are on the uncut recording.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EditorData {
+    pub id: String,
+    pub title: String,
+    pub visibility: String,
+    pub team_url: String,
+    pub public_url: Option<String>,
+    /// The uncut recording.
+    pub source_url: Option<String>,
+    pub poster_url: Option<String>,
+    pub duration_ms: i64,
+    pub cuts: Vec<(i64, i64)>,
+    pub clean_sound: bool,
+    /// pending | ready | none | failed
+    pub clean_state: String,
+    /// Loudness per 100 ms, 0-255.
+    pub peaks: Vec<u8>,
+    /// Long silences between transcript lines.
+    pub pauses: Vec<(i64, i64)>,
+    pub transcript: Vec<TranscriptLine>,
+    pub saving: bool,
 }
 
 /// AI overview for the side panel. `status`: none | pending | transcribing | summarizing |
@@ -280,10 +326,20 @@ pub mod server {
             visibility: v.visibility,
             duration_ms: v.duration_ms,
             created_at: v.created_at,
+            is_new: false,
         }
     }
 
-    pub fn overview(row: Option<reel_core::ai::AiRow>) -> AiOverview {
+    /// The removed parts the shared video reflects.
+    pub async fn applied_cuts(ctx: &Ctx, video_id: &str) -> reel_core::edits::Cuts {
+        match reel_core::media::get(&ctx.db, video_id).await {
+            Ok(Some(m)) => m.applied_cuts(),
+            _ => Default::default(),
+        }
+    }
+
+    /// The overview with times moved onto the edited video.
+    pub fn overview(row: Option<reel_core::ai::AiRow>, cuts: &reel_core::edits::Cuts) -> AiOverview {
         let Some(row) = row else {
             return AiOverview {
                 status: "none".into(),
@@ -296,10 +352,19 @@ pub mod server {
             };
         };
         AiOverview {
-            chapters: row.chapters().into_iter().map(|c| AiChapter { start_ms: c.start_ms, title: c.title }).collect(),
+            chapters: {
+                let mut out: Vec<AiChapter> = Vec::new();
+                for c in row.chapters() {
+                    let start_ms = cuts.to_edited(c.start_ms);
+                    if out.last().is_none_or(|l| start_ms > l.start_ms) {
+                        out.push(AiChapter { start_ms, title: c.title });
+                    }
+                }
+                out
+            },
             action_items: row.action_items(),
-            transcript: row
-                .transcript()
+            transcript: cuts
+                .map_segments(row.transcript())
                 .into_iter()
                 .map(|s| TranscriptLine { start_ms: s.start_ms, end_ms: s.end_ms, text: s.text })
                 .collect(),
@@ -312,9 +377,24 @@ pub mod server {
 
     /// Captions URL + language, if a transcript exists.
     pub async fn captions(ctx: &Ctx, video_id: &str) -> (Option<String>, Option<String>) {
+        let file = match reel_core::media::get(&ctx.db, video_id).await {
+            Ok(Some(m)) if !m.applied_cuts().is_empty() => match m.captions_file {
+                Some(f) => f,
+                None => return (None, None),
+            },
+            _ => "captions.vtt".to_string(),
+        };
         match reel_core::ai::get(&ctx.db, video_id).await {
-            Ok(Some(row)) if row.transcript_json.is_some() => (Some(ctx.media_url(video_id, "captions.vtt")), row.language),
+            Ok(Some(row)) if row.transcript_json.is_some() => (Some(ctx.media_url(video_id, &file)), row.language),
             _ => (None, None),
+        }
+    }
+
+    /// Edit status for the video page.
+    pub async fn edit_status(ctx: &Ctx, video_id: &str, is_owner: bool) -> (bool, Option<String>, i64) {
+        match reel_core::media::get(&ctx.db, video_id).await {
+            Ok(Some(m)) => (m.is_rendering(), m.render_error.clone().filter(|_| is_owner), m.applied_cuts().removed_ms()),
+            _ => (false, None, 0),
         }
     }
 
@@ -369,6 +449,9 @@ pub mod server {
             created_at: v.created_at,
             playback_mime: v.playback_mime,
             error: v.error,
+            saving_edits: false,
+            edit_error: None,
+            removed_ms: 0,
         }
     }
 }
@@ -384,15 +467,40 @@ pub async fn list_videos() -> Result<Library, ServerFnError> {
     let ctx = server::ctx()?;
     let user = server::current_user().await?;
     let videos = reel_core::models::list_videos_for(&ctx.db, &user.id, 500).await.map_err(server::db_err)?;
+    let watched = reel_core::models::watched_video_ids(&ctx.db, &user.id).await.map_err(server::db_err)?;
     Ok(Library {
         now_ms: reel_core::now_millis(),
         videos: videos
             .into_iter()
             // Recordings still in progress (or abandoned) are noise in the library.
             .filter(|v| v.status != reel_core::models::status::RECORDING)
-            .map(|v| server::card(&ctx, &user, v))
+            .map(|v| {
+                let is_new = v.owner_id != user.id && v.status == reel_core::models::status::READY && !watched.contains(&v.id);
+                VideoCard { is_new, ..server::card(&ctx, &user, v) }
+            })
             .collect(),
     })
+}
+
+/// Newest comments, reactions and views on your videos.
+#[server(prefix = "/api/app", endpoint = "list_activity")]
+pub async fn list_activity() -> Result<Vec<ActivityItem>, ServerFnError> {
+    let ctx = server::ctx()?;
+    let user = server::current_user().await?;
+    let rows = reel_core::models::activity_for(&ctx.db, &user.id, 12).await.map_err(server::db_err)?;
+    Ok(rows
+        .into_iter()
+        .map(|a| ActivityItem {
+            kind: a.kind,
+            video_id: a.video_id,
+            video_title: a.video_title,
+            who: a.who,
+            is_guest: a.is_guest,
+            text: a.text,
+            timestamp_ms: a.timestamp_ms,
+            at: a.at,
+        })
+        .collect())
 }
 
 #[server(prefix = "/api/app", endpoint = "get_video")]
@@ -401,7 +509,8 @@ pub async fn get_video(id: String) -> Result<VideoDetail, ServerFnError> {
     let user = server::current_user().await?;
     let v = server::load_visible(&ctx, &user, &id).await?;
     let (captions_url, captions_lang) = server::captions(&ctx, &v.id).await;
-    Ok(VideoDetail { captions_url, captions_lang, ..server::detail(&ctx, &user, v) })
+    let (saving_edits, edit_error, removed_ms) = server::edit_status(&ctx, &v.id, v.owner_id == user.id).await;
+    Ok(VideoDetail { captions_url, captions_lang, saving_edits, edit_error, removed_ms, ..server::detail(&ctx, &user, v) })
 }
 
 #[server(prefix = "/api/app", endpoint = "get_overview")]
@@ -409,7 +518,89 @@ pub async fn get_overview(id: String) -> Result<AiOverview, ServerFnError> {
     let ctx = server::ctx()?;
     let user = server::current_user().await?;
     let v = server::load_visible(&ctx, &user, &id).await?;
-    Ok(server::overview(reel_core::ai::get(&ctx.db, &v.id).await.map_err(server::db_err)?))
+    let cuts = server::applied_cuts(&ctx, &v.id).await;
+    Ok(server::overview(reel_core::ai::get(&ctx.db, &v.id).await.map_err(server::db_err)?, &cuts))
+}
+
+/// Whether saved edits are still being made into the video. The video page polls this
+/// instead of reloading everything.
+#[server(prefix = "/api/app", endpoint = "edits_saving")]
+pub async fn edits_saving(id: String) -> Result<bool, ServerFnError> {
+    let ctx = server::ctx()?;
+    let user = server::current_user().await?;
+    let v = server::load_visible(&ctx, &user, &id).await?;
+    Ok(server::edit_status(&ctx, &v.id, v.owner_id == user.id).await.0)
+}
+
+/// The editor's view of a video (owner only).
+#[server(prefix = "/api/app", endpoint = "get_editor")]
+pub async fn get_editor(id: String) -> Result<EditorData, ServerFnError> {
+    use reel_core::{edits, media};
+    let ctx = server::ctx()?;
+    let user = server::current_user().await?;
+    let v = server::load_editable(&ctx, &user, &id).await?;
+    let mut m = media::get(&ctx.db, &v.id).await.map_err(server::db_err)?;
+    if m.is_none() {
+        // Recorded before editing existed: start from the file people watch now.
+        if let Some(file) = v.playback_file.as_deref() {
+            media::create(&ctx.db, &v.id, file, v.duration_ms).await.map_err(server::db_err)?;
+            if !file.starts_with("play.") {
+                ctx.jobs.enqueue(&ctx.db, &v.id, reel_core::jobs::kind::CLEAN).await.map_err(server::db_err)?;
+            }
+            m = media::get(&ctx.db, &v.id).await.map_err(server::db_err)?;
+        }
+    }
+    let Some(m) = m else { return Err(ServerFnError::new("The video is still being processed. Try again in a moment.")) };
+    let duration_ms = m.base_duration_ms.or(v.duration_ms).unwrap_or(0);
+    let transcript = reel_core::ai::get(&ctx.db, &v.id).await.map_err(server::db_err)?.map(|r| r.transcript()).unwrap_or_default();
+    let public = v.visibility() == reel_core::models::Visibility::Public;
+    Ok(EditorData {
+        source_url: Some(ctx.media_url(&v.id, &m.base_file)),
+        poster_url: v.thumbnail_file.as_deref().map(|f| ctx.media_url(&v.id, f)),
+        team_url: ctx.team_url(&v.id),
+        public_url: public.then(|| ctx.public_url(&v.share_token)),
+        duration_ms,
+        cuts: m.cuts().ranges().to_vec(),
+        clean_sound: m.clean_sound,
+        clean_state: m.clean_state.clone(),
+        peaks: m.peaks(),
+        pauses: edits::suggest_pauses(&transcript, duration_ms, 2000, 300),
+        transcript: transcript.into_iter().map(|s| TranscriptLine { start_ms: s.start_ms, end_ms: s.end_ms, text: s.text }).collect(),
+        saving: m.is_rendering(),
+        id: v.id,
+        title: v.title,
+        visibility: v.visibility,
+    })
+}
+
+/// Saves the title, the removed parts (JSON `[[start_ms, end_ms], ...]` on the uncut
+/// recording) and the "Clean sound" choice. The video is remade in the background; the link
+/// stays the same.
+#[server(prefix = "/api/app", endpoint = "save_edits")]
+pub async fn save_edits(id: String, title: String, cuts_json: String, clean_sound: bool) -> Result<(), ServerFnError> {
+    use reel_core::{edits::Cuts, media};
+    let ctx = server::ctx()?;
+    let user = server::current_user().await?;
+    let v = server::load_editable(&ctx, &user, &id).await?;
+    let Some(m) = media::get(&ctx.db, &v.id).await.map_err(server::db_err)? else {
+        return Err(ServerFnError::new("The video is still being processed. Try again in a moment."));
+    };
+    let ranges: Vec<(i64, i64)> = serde_json::from_str(&cuts_json).map_err(|_| ServerFnError::new("Those edits couldn't be read"))?;
+    if ranges.len() > 500 {
+        return Err(ServerFnError::new("That's too many edits for one video"));
+    }
+    let duration_ms = m.base_duration_ms.or(v.duration_ms).unwrap_or(0);
+    let cuts = Cuts::normalized(ranges, duration_ms);
+    if title.trim() != v.title && !title.trim().is_empty() {
+        reel_core::models::rename_video(&ctx.db, &v.id, &title).await.map_err(server::db_err)?;
+    }
+    if cuts != m.cuts() || clean_sound != m.clean_sound || m.render_error.is_some() {
+        media::save_edits(&ctx.db, &v.id, &cuts, clean_sound).await.map_err(server::db_err)?;
+        if m.is_final_base() {
+            ctx.jobs.enqueue(&ctx.db, &v.id, reel_core::jobs::kind::RENDER).await.map_err(server::db_err)?;
+        }
+    }
+    Ok(())
 }
 
 /// Re-runs transcription and summary (owner only).
@@ -510,7 +701,8 @@ pub async fn public_overview(token: String) -> Result<AiOverview, ServerFnError>
     let ctx = server::ctx()?;
     match server::public_video_by_token(&ctx, &token).await.ok() {
         Some(v) => {
-            let mut o = server::overview(reel_core::ai::get(&ctx.db, &v.id).await.map_err(server::db_err)?);
+            let cuts = server::applied_cuts(&ctx, &v.id).await;
+            let mut o = server::overview(reel_core::ai::get(&ctx.db, &v.id).await.map_err(server::db_err)?, &cuts);
             // Setup hints are for the team, not outside viewers.
             if o.status == "unavailable" || o.status == "failed" {
                 o.message = None;
@@ -794,10 +986,19 @@ pub async fn search_videos(q: String) -> Result<Vec<SearchHit>, ServerFnError> {
     let ctx = server::ctx()?;
     let user = server::current_user().await?;
     let hits = reel_core::ai::search_transcripts(&ctx.db, &user.id, &q, 100).await.map_err(server::db_err)?;
-    Ok(hits
-        .into_iter()
-        .map(|(video_id, seg)| SearchHit { snippet: reel_core::ai::snippet(&seg.text, &q), video_id, start_ms: seg.start_ms })
-        .collect())
+    let mut out = Vec::with_capacity(hits.len());
+    let mut cuts: std::collections::HashMap<String, reel_core::edits::Cuts> = Default::default();
+    for (video_id, seg) in hits {
+        if !cuts.contains_key(&video_id) {
+            cuts.insert(video_id.clone(), server::applied_cuts(&ctx, &video_id).await);
+        }
+        let c = &cuts[&video_id];
+        if c.contains(seg.start_ms) {
+            continue; // said in a part that was edited out
+        }
+        out.push(SearchHit { snippet: reel_core::ai::snippet(&seg.text, &q), start_ms: c.to_edited(seg.start_ms), video_id });
+    }
+    Ok(out)
 }
 
 #[cfg(all(test, feature = "ssr"))]
